@@ -455,6 +455,13 @@ fn update_peer(
         _ => return,
     };
     let attempt = p.attempt;
+    p.setup = if offer.is_some() {
+        "Processing remote offer"
+    } else {
+        "Preparing local offer"
+    };
+    p.ice = None;
+    p.selected_path = None;
     p.selected_ip = None;
     p.packets.clear();
     p.sharing = false;
@@ -497,6 +504,10 @@ fn update_peer(
             } else {
                 Status::Failed
             };
+            if let Err(e) = &result {
+                p.last_failure = Some(format!("{}: {e}", p.setup));
+            }
+            p.selected_path = None;
             p.control = None;
             p.audio = None;
             p.sharing = false;

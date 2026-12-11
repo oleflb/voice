@@ -185,6 +185,7 @@ enum Form {
     RoomName,
     Import,
     Share(String),
+    Details(nostr_sdk::PublicKey),
     Delete,
     Leave,
 }
@@ -197,6 +198,7 @@ impl Form {
             Self::RoomName => "New session: enter a name",
             Self::Import => "Paste a private room invite",
             Self::Share(_) => "Secret invite — share privately",
+            Self::Details(_) => "Connection details",
             Self::Delete => "Delete session?",
             Self::Leave => "Leave call?",
         }
@@ -287,7 +289,11 @@ impl View {
         self.draft = match form {
             Form::Name | Form::RoomName => Some(TextEdit::new(64)),
             Form::Import => Some(TextEdit::new(1024)),
-            Form::Share(_) | Form::Delete | Form::Leave | Form::Devices { .. } => None,
+            Form::Share(_)
+            | Form::Details(_)
+            | Form::Delete
+            | Form::Leave
+            | Form::Devices { .. } => None,
         };
         self.form = Some(form);
         self.notice.clear();
@@ -317,7 +323,13 @@ impl View {
             Some(Form::Import) => {
                 self.room = lobby.add_room(Room::parse(value).context("Invalid room invite")?)?;
             }
-            Some(Form::Share(_) | Form::Delete | Form::Leave | Form::Devices { .. }) => {}
+            Some(
+                Form::Share(_)
+                | Form::Details(_)
+                | Form::Delete
+                | Form::Leave
+                | Form::Devices { .. },
+            ) => {}
             None => {}
         }
         self.form = None;
@@ -416,8 +428,19 @@ impl View {
             frame.render_widget(ratatui::widgets::Clear, popup);
             frame.render_widget(Paragraph::new(lines).block(panel(form.title())), popup);
         }
-        if let Some(form @ (Form::Delete | Form::Leave)) = &self.form {
-            let content = if matches!(form, Form::Delete) {
+        if let Some(form @ (Form::Details(_) | Form::Delete | Form::Leave)) = &self.form {
+            let content = if let Form::Details(id) = form {
+                let details = lobby
+                    .active
+                    .borrow()
+                    .as_ref()
+                    .and_then(|call| {
+                        let state = call.state.lock();
+                        state.peers.get(id).map(crate::call::Peer::details)
+                    })
+                    .unwrap_or_else(|| "Participant left".into());
+                format!("{details}\n\nEsc close")
+            } else if matches!(form, Form::Delete) {
                 let room = &lobby.config.rooms[self.room];
                 let leave = if lobby
                     .active
@@ -471,7 +494,10 @@ impl View {
             header,
         );
         if let Some(form) = &self.form
-            && !matches!(form, Form::Delete | Form::Leave | Form::Devices { .. })
+            && !matches!(
+                form,
+                Form::Details(_) | Form::Delete | Form::Leave | Form::Devices { .. }
+            )
         {
             let (text, help) = match form {
                 Form::Share(invite) => (invite.as_str(), "c copy to clipboard · Esc close"),
@@ -671,13 +697,13 @@ impl View {
                 "Alt+arrows/hjkl focus · arrows/hjkl select · Enter join · n new · i import · s share · d delete\nm enable mic · t chat · Esc leave · q quit"
             }
             Pane::People if !audio_available => {
-                "Alt+arrows/hjkl focus · arrows/hjkl select · m enable mic · t chat\nv watch · s share desktop · Esc leave · q quit"
+                "Alt+arrows/hjkl focus · arrows/hjkl select · m enable mic · t chat\nEnter details · v watch · s share desktop · Esc leave · q quit"
             }
             Pane::Sessions => {
                 "Alt+arrows/hjkl focus · arrows/hjkl select · Enter join · n new · i import · s share · d delete\nt chat · m mic mute · Esc leave · q quit"
             }
             Pane::People => {
-                "Alt+arrows/hjkl focus · hover or arrows/hjkl select · +/- selected level\nx mute participant · m mic mute · t chat · v watch · s share desktop · Esc leave · q quit"
+                "Alt+arrows/hjkl focus · hover or arrows/hjkl select · +/- selected level\nx mute participant · m mic mute · t chat · Enter details · v watch · s share desktop · Esc leave · q quit"
             }
         };
         let help = if self.focus == Pane::Chat && !self.chat_input.error.is_empty() {
@@ -786,6 +812,12 @@ impl View {
                 cursor,
             });
             self.notice = notice;
+            return Ok(true);
+        }
+        if matches!(self.form, Some(Form::Details(_))) {
+            if matches!(key, KeyCode::Esc | KeyCode::Enter) {
+                self.form = None;
+            }
             return Ok(true);
         }
         if matches!(self.form, Some(Form::Delete)) {
@@ -911,6 +943,11 @@ impl View {
         }
         match key {
             KeyCode::Char('q') => return Ok(false),
+            KeyCode::Enter if self.focus == Pane::People => {
+                if let LevelRow::Peer(id) = self.selected {
+                    self.edit(Form::Details(id));
+                }
+            }
             KeyCode::Char('d') | KeyCode::Delete
                 if self.focus == Pane::Sessions && self.room < lobby.config.rooms.len() =>
             {
@@ -1314,6 +1351,16 @@ mod tests {
                 "{text}"
             );
         }
+        view.focus = Pane::People;
+        view.selected = LevelRow::Peer(key);
+        view.key(KeyCode::Enter, &mut first)?;
+        assert!(matches!(view.form, Some(Form::Details(id)) if id == key));
+        let frame = terminal.draw(|f| view.draw(f, &first))?;
+        let text: String = frame.buffer.content.iter().map(|c| c.symbol()).collect();
+        assert!(text.contains("Connection details") && text.contains("Bob · Connected"));
+        view.key(KeyCode::Esc, &mut first)?;
+        assert!(view.form.is_none() && first.active.borrow().is_some());
+        view.focus = Pane::Chat;
         view.chat_scroll = u16::MAX;
         terminal.draw(|f| view.draw(f, &first))?;
         let top = view.chat_scroll;

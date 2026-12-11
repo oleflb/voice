@@ -29,6 +29,8 @@ In both clients, **50% participant volume** is the balanced speech level. Go hig
 
 The participant count (`n/16`) includes you in a call and counts known sessions, not just working links. A lobby preview counts only the sessions it has seen. Each client can connect to 15 others; older clients still have their original limit.
 
+In the terminal, select a participant in the Participants pane and press **Enter**; **Esc** closes the details. Details are local to your client. They show offer/answer progress, ICE state, and the selected local → remote network path and round-trip time when reported. These details can contain private or public IP addresses; redact them before sharing a screenshot.
+
 ## Share video
 
 - **Browser:** Use **Share screen** or **Share camera**. To subscribe to someone else's stream, click **Watch video** next to their name. Video doesn't carry call audio.

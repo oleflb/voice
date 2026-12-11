@@ -301,6 +301,9 @@ impl Link {
         if let Some(p) = self.call.state.lock().peers.get_mut(&self.session)
             && p.attempt == self.attempt
         {
+            if !available {
+                p.selected_path = None;
+            }
             p.status = if !available {
                 Status::Reconnecting
             } else if self.channel.is_some() {
@@ -338,6 +341,11 @@ impl Link {
                     self.rtc
                         .sdp_api()
                         .accept_answer(offer, serde_json::from_str(&sdp)?)?;
+                    if let Some(p) = self.call.state.lock().peers.get_mut(&self.session)
+                        && p.attempt == self.attempt
+                    {
+                        p.setup = "Remote answer accepted";
+                    }
                     for candidate in self.early.drain(..) {
                         self.rtc.add_remote_candidate(candidate);
                     }
@@ -444,18 +452,28 @@ impl Link {
     fn event(&mut self, event: Event) -> Result<()> {
         match event {
             Event::PeerStats(stats) => {
-                if let Some(pair) = stats.selected_candidate_pair {
-                    self.rtt = pair.current_round_trip_time;
-                    let ip = pair.local.addr.ip();
-                    let old = self.selected.replace(ip);
-                    let mut state = self.call.state.lock();
-                    if let Some(p) = state.peers.get_mut(&self.session)
-                        && p.attempt == self.attempt
+                let pair = stats.selected_candidate_pair;
+                self.rtt = pair.as_ref().and_then(|pair| pair.current_round_trip_time);
+                let old = self.selected;
+                self.selected = pair.as_ref().map(|pair| pair.local.addr.ip());
+                let mut state = self.call.state.lock();
+                if let Some(p) = state.peers.get_mut(&self.session)
+                    && p.attempt == self.attempt
+                {
+                    p.selected_path = pair.filter(|_| self.lost.is_none()).map(|pair| {
+                        let rtt = self.rtt.map_or_else(String::new, |rtt| {
+                            format!(" · RTT {} ms", rtt.as_millis())
+                        });
+                        format!(
+                            "Direct {} · {} → {}{rtt}",
+                            pair.protocol, pair.local.addr, pair.remote.addr
+                        )
+                    });
+                    p.selected_ip = self.selected;
+                    if let (Some(old), Some(ip)) = (old, self.selected)
+                        && old != ip
                     {
-                        p.selected_ip = self.selected;
-                        if old.is_some_and(|previous| previous != ip) {
-                            state.notify(format!("{}: switched to local route {ip}", self.name));
-                        }
+                        state.notify(format!("{}: switched to local route {ip}", self.name));
                     }
                 }
             }
@@ -528,14 +546,17 @@ impl Link {
                 self.transport_state(self.lost.is_none() && !self.routes.is_empty());
             }
             Event::ChannelClose(id) if self.channel == Some(id) => self.rtc.disconnect(),
-            Event::IceConnectionStateChange(str0m::IceConnectionState::Disconnected) => {
-                self.transport_state(false);
-            }
-            Event::IceConnectionStateChange(s) if s.is_connected() => {
-                self.transport_state(!self.routes.is_empty());
-            }
-            Event::IceConnectionStateChange(_) if self.channel.is_some() => {
-                self.transport_state(false);
+            Event::IceConnectionStateChange(s) => {
+                if let Some(p) = self.call.state.lock().peers.get_mut(&self.session)
+                    && p.attempt == self.attempt
+                {
+                    p.ice = Some(s);
+                }
+                if s.is_connected() {
+                    self.transport_state(!self.routes.is_empty());
+                } else if s == str0m::IceConnectionState::Disconnected || self.channel.is_some() {
+                    self.transport_state(false);
+                }
             }
             Event::ChannelData(d)
                 if self.channel == Some(d.id) && !d.binary && d.data.len() <= 16384 =>
@@ -597,10 +618,22 @@ impl Link {
         let attempt = self.attempt;
         let publisher = room.clone();
         let recipient = member.clone();
+        let call = self.call.clone();
+        let is_offer = matches!(description, Description::Offer(_));
         jobs.spawn(async move {
             publisher
                 .send(&recipient, Signal::new(attempt, description))
                 .await?;
+            if let Some(p) = call.state.lock().peers.get_mut(&recipient.session)
+                && p.attempt == attempt
+                && p.setup != "Remote answer accepted"
+            {
+                p.setup = if is_offer {
+                    "Offer published; waiting for answer"
+                } else {
+                    "Remote offer accepted; answer published"
+                };
+            }
             Ok(None)
         });
         let dirty = Arc::new(AtomicBool::new(false));
@@ -889,6 +922,15 @@ pub async fn connect(
             Some(pending),
         )
     };
+    if let Some(p) = call.state.lock().peers.get_mut(&member.session)
+        && p.attempt == attempt
+    {
+        p.setup = if pending.is_some() {
+            "Local offer ready; waiting for answer"
+        } else {
+            "Remote offer accepted; local answer ready"
+        };
+    }
     let mut link = Link {
         routes,
         attempt,

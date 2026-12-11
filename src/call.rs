@@ -14,7 +14,7 @@ use std::{
 use tokio::sync::{mpsc, watch};
 use voice_core::Member;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Status {
     Present,
     Connecting,
@@ -42,11 +42,30 @@ pub struct Peer {
     pub attempt: u32,
     pub next_retry: Instant,
     pub failures: u8,
+    pub setup: &'static str,
+    pub ice: Option<str0m::IceConnectionState>,
+    pub selected_path: Option<String>,
+    pub last_failure: Option<String>,
     pub selected_ip: Option<std::net::IpAddr>,
     pub seen: Instant,
 }
 
 impl Peer {
+    pub fn details(&self) -> String {
+        let ice = self
+            .ice
+            .map_or_else(|| "not reported".into(), |s| format!("{s:?}"));
+        let path = self.selected_path.as_deref().unwrap_or("none reported");
+        let failure = self
+            .last_failure
+            .as_ref()
+            .map_or_else(String::new, |e| format!("\nLast failure: {e}"));
+        format!(
+            "{} · {:?}\nSignaling: {}\nICE (last observed): {ice}\nSelected path (local → remote): {path}{failure}",
+            self.member.name, self.status, self.setup
+        )
+    }
+
     pub fn signal(&mut self, command: Command) {
         if let Some(tx) = &self.control
             && tx.try_send(command).is_err()
@@ -80,6 +99,10 @@ impl Peer {
             attempt: 0,
             next_retry: Instant::now(),
             failures: 0,
+            setup: "Waiting for offer",
+            ice: None,
+            selected_path: None,
+            last_failure: None,
             selected_ip: None,
             seen: Instant::now(),
         }

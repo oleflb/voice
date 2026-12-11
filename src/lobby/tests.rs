@@ -625,6 +625,18 @@ async fn exercise_call(
     )
     .await?;
 
+    until(
+        || {
+            alice.state.lock().peers.values().any(|p| {
+                p.ice.is_some_and(|s| s.is_connected())
+                    && p.selected_path
+                        .as_deref()
+                        .is_some_and(|path| path.contains(" → "))
+            })
+        },
+        "Selected route should appear in connection details",
+    )
+    .await?;
     {
         let mut state = alice.state.lock();
         let tx = state
