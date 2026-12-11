@@ -50,3 +50,9 @@ li { margin-bottom: .65rem; }
 small { display: block; }
 .sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
 @media (max-width: 40rem) { .columns { grid-template-columns: 1fr; } }
+
+#peers li { position: relative; }
+.peer-details { display: none; position: absolute; z-index: 1; left: 0; top: 100%; width: max-content;
+  max-width: min(28rem, 100%); pointer-events: none; white-space: pre-line; font-size: .85rem;
+  padding: .5rem; border: 1px solid #566a5e; border-radius: .3rem; background: #101614; }
+#peers li:hover > .peer-details, #peers li:focus-within > .peer-details { display: block; }

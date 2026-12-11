@@ -34,3 +34,44 @@ test("capacity counts sessions and reuses a departed peer's slot", async t => {
   lifetime.abort();
   assert.equal(count.textContent, "");
 });
+
+test("a delayed stats read cannot revive a failed path", async t => {
+  const $ = setupPage();
+  const result = Promise.withResolvers();
+  let pc;
+  globalThis.RTCPeerConnection = class {
+    iceConnectionState = "checking";
+    constructor() { pc = this; }
+    async getStats() { return result.promise; }
+    addTransceiver() { return { sender: { replaceTrack() {} } }; }
+    createDataChannel() { return { label: "voice" }; }
+    createOffer() { return { type: "offer" }; }
+    setLocalDescription(sdp) { this.localDescription = sdp; }
+    close() {}
+  };
+  const { startCall, selectedPath } = await import("../web/peer.js");
+  const stats = new Map(Object.entries({
+    transport: { type: "transport", selectedCandidatePairId: "selected" },
+    other: { type: "candidate-pair", state: "succeeded", currentRoundTripTime: 2 },
+    selected: { type: "candidate-pair", localCandidateId: "local", remoteCandidateId: "remote", currentRoundTripTime: .027 },
+    local: { candidateType: "host", protocol: "udp", address: "::1", port: 4321 },
+    remote: { candidateType: "srflx" },
+  }));
+  assert.match(selectedPath(stats), /Direct UDP host \[::1\]:4321 → srflx \(address hidden\) · RTT 27 ms/);
+  assert.match(selectedPath(new Map([...stats, ["remote", { candidateType: "relay" }]])), /^Relayed UDP/);
+  assert.equal(selectedPath(new Map([["other", stats.get("other")]])), "none reported");
+  const lifetime = new AbortController(); t.after(() => lifetime.abort());
+  const receive = startCall({ async send() {}, async announce() {} }, lifetime.signal, "Me", () => {}, 16);
+  receive({ session: "1", name: "Peer" }, { Presence: { dial: true } });
+  await flush();
+  const row = $("peers").children[1];
+  const tip = row.children.find(el => el.className === "peer-details");
+  row.onpointerenter();
+  assert.match(tip.textContent, /waiting for answer/);
+  pc.iceConnectionState = "failed";
+  pc.oniceconnectionstatechange();
+  result.resolve(stats);
+  await flush();
+  assert.match(tip.textContent, /Last failure: .*ICE: failed/);
+  assert.doesNotMatch(tip.textContent, /4321/);
+});

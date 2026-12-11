@@ -1,5 +1,25 @@
 import { input, output, capture, route, refresh, audioInfo } from "./devices.js";
 
+// A succeeded pair isn't necessarily the one carrying traffic. Prefer the transport's
+// selected pair, with Firefox's explicit selected flag as a fallback.
+export function selectedPath(stats) {
+  const reports = [...stats.values()];
+  const transport = reports.find(s => s.type === "transport" && s.selectedCandidatePairId);
+  const pair = stats.get(transport?.selectedCandidatePairId)
+    ?? reports.find(s => s.type === "candidate-pair" && s.selected);
+  if (!pair) return "none reported";
+  const local = stats.get(pair.localCandidateId), remote = stats.get(pair.remoteCandidateId);
+  const endpoint = c => {
+    const addr = c?.address ?? c?.ip;
+    const host = addr?.includes(":") ? `[${addr}]` : addr;
+    return `${c?.candidateType ?? "unknown type"} ${host ? host + (c.port ? `:${c.port}` : "") : "(address hidden)"}`;
+  };
+  const rtt = Number.isFinite(pair.currentRoundTripTime) ? ` · RTT ${Math.round(pair.currentRoundTripTime * 1000)} ms` : "";
+  const types = [local?.candidateType, remote?.candidateType];
+  const route = types.includes("relay") ? "Relayed " : types.every(Boolean) ? "Direct " : "";
+  return `${route}${(local?.protocol ?? remote?.protocol ?? "unknown protocol").toUpperCase()} ${endpoint(local)} → ${endpoint(remote)}${rtt}`;
+}
+
 const $ = id => document.getElementById(id);
 
 function append(parent, tag, text) {
@@ -198,7 +218,34 @@ export function startCall(room, lifetime, name, status, capacity) {
   function connected(p) {
     return !p.ended && p.lost == null && p.ch?.readyState === "open" && p.pc?.connectionState === "connected";
   }
+  function showDetails(p) {
+    const pc = p.pc;
+    p.details.textContent = [
+      `Connection: ${p.ended || (p.lost != null ? "reconnecting" : pc?.connectionState ?? "waiting")}`,
+      `Signaling: ${p.setup}`,
+      `Data channel: ${p.ended ? "closed" : p.ch?.readyState ?? "not open"}`,
+      `ICE: ${p.ended ? p.finalIce : pc?.iceConnectionState ?? "not started"}`,
+      `Selected path (local → remote): ${p.ended || p.lost != null ? "none active" : p.path ?? "none reported"}`,
+      ...(p.lastFailure ? [`Last failure: ${p.lastFailure}`] : []),
+    ].join("\n");
+  }
+  async function inspect(p) {
+    showDetails(p);
+    const pc = p.pc;
+    if (!pc?.getStats || p.ended || p.lost != null || p.reading === pc) return;
+    p.reading = pc;
+    try {
+      const path = selectedPath(await pc.getStats());
+      if (p.pc === pc && !p.ended && p.lost == null) p.path = path;
+    } catch { if (p.pc === pc) p.path = "statistics unavailable"; }
+    finally { if (p.reading === pc) p.reading = null; }
+    if (!lifetime.aborted && p.pc === pc) showDetails(p);
+  }
+  const diagnostics = setInterval(() => {
+    for (const p of peers.values()) if (p.hover || p.focused) inspect(p);
+  }, 2000);
   function connection(p) {
+    showDetails(p);
     const reason = p.ended || (p.lost != null ? "Reconnecting"
       : connected(p) ? "" : "Connecting");
     if (reason === p.label.title) return;
@@ -208,8 +255,11 @@ export function startCall(room, lifetime, name, status, capacity) {
     p.row.classList.toggle("dim-name", !!reason);
     p.label.textContent = p.ended ? "!" : "";
   }
-  function finish(p, reason) {
+  function finish(p, reason, error) {
     if (p.ended) return;
+    p.finalIce = p.pc?.iceConnectionState ?? "not started";
+    if (reason !== "left" && reason !== "reconnecting") p.lastFailure = `${p.setup}: ${error?.message ?? reason} (ICE: ${p.finalIce})`;
+    p.path = null;
     p.ended = reason;
     connection(p);
     clearTimeout(p.timer);
@@ -299,11 +349,13 @@ export function startCall(room, lifetime, name, status, capacity) {
     if (update.Signal?.Answer) {
       if (p.pc?.signalingState === "have-local-offer") {
         await accept(update.Signal.Answer);
+        if (current()) { p.setup = "Remote answer accepted"; showDetails(p); }
       }
       return;
     }
     const offer = update.Signal?.Offer;
     if (p.pc || (!update.Presence?.dial && !offer)) return;
+    p.setup = offer ? "Processing remote offer" : "Preparing local offer";
     const pc = p.pc = new RTCPeerConnection({ bundlePolicy: "max-bundle", iceServers: stun ? [{ urls: `stun:${stun}` }] : [] });
     pc.onicecandidate = ({ candidate }) => {
       if (candidate?.candidate && current()) send({ Ice: candidate.candidate }).catch(e => { if (current()) status(e.message); });
@@ -315,6 +367,7 @@ export function startCall(room, lifetime, name, status, capacity) {
       if (ice === "failed" || pc.connectionState === "failed") return finish(p, "connection failed");
       if (ice === "disconnected" || pc.connectionState === "disconnected"
           || (ice === "checking" && p.ch?.readyState === "open")) {
+        p.path = null;
         p.lost ??= setTimeout(() => { if (current()) finish(p, "disconnected"); }, 8000);
       } else if ((ice === "connected" || ice === "completed") && pc.connectionState === "connected") {
         clearTimeout(p.lost);
@@ -411,7 +464,11 @@ export function startCall(room, lifetime, name, status, capacity) {
     await p.audio.sender.replaceTrack(mic ?? null);
     await pc.setLocalDescription(offer ? await pc.createAnswer() : await pc.createOffer());
     const description = { [offer ? "Answer" : "Offer"]: JSON.stringify(pc.localDescription) };
-    if (current()) await send(description);
+    if (current()) {
+      p.setup = offer ? "Publishing answer" : "Publishing offer";
+      await send(description);
+      if (current()) { p.setup = offer ? "Remote offer accepted; answer published" : "Offer published; waiting for answer"; showDetails(p); }
+    }
   }
 
   function sendSignal(p, signal) {
@@ -450,7 +507,7 @@ export function startCall(room, lifetime, name, status, capacity) {
       const candidates = p.nextIce?.attempt === attempt ? p.nextIce.candidates : new Set();
       finish(p, "reconnecting");
       Object.assign(p, { attempt, candidates, pc: null, audio: null, ch: null, receiver: null,
-        ended: null, nextIce: null, retryAt: 0, seen: performance.now(), work: Promise.resolve() });
+        ended: null, path: null, setup: "Starting new attempt", nextIce: null, retryAt: 0, seen: performance.now(), work: Promise.resolve() });
       connection(p);
     }
     if (p && update.Signal && attempt !== p.attempt) return;
@@ -465,6 +522,19 @@ export function startCall(room, lifetime, name, status, capacity) {
       p = { member, name, row, button, attempt, failures: 0, seen: performance.now(), meter: meter(button), label: append(button, "span", ""), candidates: new Set(), work: Promise.resolve() };
       p.label.className = "connection";
       p.label.setAttribute("role", "img");
+      const info = append(row, "button", "ⓘ");
+      info.setAttribute("aria-label", `Connection details for ${name}`);
+      p.details = append(row, "span", "");
+      p.details.className = "peer-details";
+      p.details.id = `connection-${member.session}`;
+      p.details.setAttribute("role", "tooltip");
+      info.setAttribute("aria-describedby", p.details.id);
+      row.onpointerenter = () => { p.hover = true; inspect(p); };
+      row.onpointerleave = () => { p.hover = false; };
+      row.onfocusin = () => { p.focused = true; inspect(p); };
+      row.onfocusout = e => { p.focused = row.contains(e.relatedTarget); };
+      info.onclick = () => info.focus();
+      p.setup = "Waiting for offer";
       connection(p);
       peers.set(member.session, p);
       updateCount();
@@ -475,7 +545,7 @@ export function startCall(room, lifetime, name, status, capacity) {
       const version = p.attempt;
       const current = () => !lifetime.aborted && !p.ended && p.attempt === version;
       p.work = p.work.then(() => current() && signal(p, update, current))
-        .catch(() => { if (current()) finish(p, "connection failed"); });
+        .catch(e => { if (current()) finish(p, "connection failed", e); });
     }
   }
   async function publishPresence() {
@@ -497,6 +567,7 @@ export function startCall(room, lifetime, name, status, capacity) {
     if (screen) screen.onclick = camera.onclick = stop.onclick = null;
     ++generation;
     clearInterval(activity);
+    clearInterval(diagnostics);
     count.textContent = "";
     watchTrack(self, null);
     mic?.stop();

@@ -29,7 +29,9 @@ In both clients, **50% participant volume** is the balanced speech level. Go hig
 
 The participant count (`n/16`) includes you in a call and counts known sessions, not just working links. A lobby preview counts only the sessions it has seen. Each client can connect to 15 others; older clients still have their original limit.
 
-In the terminal, select a participant in the Participants pane and press **Enter**; **Esc** closes the details. Details are local to your client. They show offer/answer progress, ICE state, and the selected local → remote network path and round-trip time when reported. These details can contain private or public IP addresses; redact them before sharing a screenshot.
+Hover over a participant in the browser (or focus **ⓘ**). In the terminal, select a participant in the Participants pane and press **Enter**; **Esc** closes the details. Details are local to your client. They show offer/answer progress, ICE state, and the selected local → remote network path and round-trip time when reported. Browsers may hide addresses. These details can contain private or public IP addresses; redact them before sharing a screenshot.
+
+“Waiting for answer” means setup hasn't completed. An accepted answer with ICE still checking means the peers are looking for a working path. Neither condition alone proves a particular NAT type. This app still uses STUN, not TURN.
 
 ## Share video
 
