@@ -1,3 +1,4 @@
+import { routeAttempt } from "./attempt.js";
 import { input, output, capture, route, refresh, audioInfo } from "./devices.js";
 
 // A succeeded pair isn't necessarily the one carrying traffic. Prefer the transport's
@@ -481,36 +482,20 @@ export function startCall(room, lifetime, name, status, capacity) {
       if (p) { finish(p, "left"); p.row.remove(); peers.delete(member.session); updateCount(); }
       return;
     }
-    let attempt = update.Signal?.attempt ?? 0;
-    if (attempt) update = { Signal: update.Signal.signal };
-    const retry = p && performance.now() >= (p.retryAt ?? 0);
-    if (p && update.Signal && attempt < p.attempt) return;
-    if (p && attempt > p.attempt && update.Signal?.Remove) {
-      if (p.nextIce?.attempt === attempt) p.nextIce.candidates.delete(update.Signal.Remove);
-      return;
-    }
-    if (p && attempt > p.attempt && update.Signal?.Ice) {
-      if (p.nextIce?.attempt !== attempt) p.nextIce = { attempt, candidates: new Set() };
-      if (p.nextIce.candidates.size < 32) p.nextIce.candidates.add(update.Signal.Ice);
-      return;
-    }
-    if (p?.ended && update.Presence && !update.Presence.dial && retry) {
-      p.retryAt = performance.now() + 8000;
+    const action = routeAttempt(p, update, performance.now(), began);
+    if (!action) return;
+    if (action.reconnect) {
       sendSignal(p, "Reconnect").catch(e => status(e.message));
+      return;
     }
-    if (p && ((update.Signal === "Reconnect" && attempt === p.attempt && retry)
-        || (p.ended && update.Presence?.dial && retry))) {
-      attempt = Math.max(p.attempt + 1, Math.floor((performance.now() - began) / 1000));
-      update = { Presence: { dial: true } };
-    }
-    if (p && attempt > p.attempt && (update.Signal?.Offer || update.Presence?.dial)) {
-      const candidates = p.nextIce?.attempt === attempt ? p.nextIce.candidates : new Set();
+    const { attempt, candidates } = action;
+    update = action.update;
+    if (candidates) {
       finish(p, "reconnecting");
       Object.assign(p, { attempt, candidates, pc: null, audio: null, ch: null, receiver: null,
         ended: null, path: null, setup: "Starting new attempt", nextIce: null, retryAt: 0, seen: performance.now(), work: Promise.resolve() });
       connection(p);
     }
-    if (p && update.Signal && attempt !== p.attempt) return;
     if (!p) {
       if (peers.size >= capacity - 1) return;
       const row = append($("peers"), "li", "");

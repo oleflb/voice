@@ -59,3 +59,20 @@ test("only early ICE is capped, and reconnect drains the right attempt", async t
   assert.deepEqual(pcs[1].added, []);
   assert.deepEqual(pcs[2].added, ["kept"]);
 });
+
+test("attempt routing keeps only the matching future candidates, without a browser", async () => {
+  const { routeAttempt } = await import("../web/attempt.js");
+  const p = { attempt: 2 };
+  const route = (attempt, signal) => routeAttempt(p, { Signal: { attempt, signal } }, 5000, 0);
+  assert.equal(route(1, { Offer: "stale" }), undefined);
+  for (let i = 0; i < 40; i++) route(3, { Ice: `c${i}` });
+  route(3, { Remove: "c0" });
+  route(4, { Remove: "c1" });
+  const next = route(3, { Offer: "new" });
+  assert.equal(next.attempt, 3);
+  assert.deepEqual([...next.candidates], Array.from({ length: 31 }, (_, i) => `c${i + 1}`));
+  p.ended = true;
+  assert.equal(routeAttempt(p, { Presence: { dial: false } }, 5000, 0).reconnect, true);
+  assert.equal(p.retryAt, 13000);
+  assert.equal(routeAttempt(p, { Presence: { dial: false } }, 5001, 0).reconnect, undefined);
+});
