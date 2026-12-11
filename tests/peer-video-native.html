@@ -18,7 +18,7 @@ await run(async signal => {
   });
   const room = await wasm.join(invite, wasm.installation_key(), "Browser", relay);
   $("call").hidden = false;
-  const receive = startCall(room, signal, "Browser", text => { $("status").textContent = text; });
+  const receive = startCall(room, signal, "Browser", text => { $("status").textContent = text; }, wasm.room_capacity());
   void (async () => {
     while (!signal.aborted) receive(...JSON.parse(await room.next()));
   })();

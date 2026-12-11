@@ -70,7 +70,25 @@ async fn route_withdrawal_only_removes_candidates_for_its_attempt() -> Result<()
             &mut jobs,
         );
     }
+    // Pending sessions take a slot too, but the limit never blocks updates to an existing peer.
+    for _ in 0..16 {
+        let id = nostr_sdk::Keys::generate().public_key();
+        let other = Member {
+            session: id,
+            identity: id,
+            ..member.clone()
+        };
+        update_peer(
+            &call,
+            &room,
+            other,
+            Some(Update::Presence { dial: false }),
+            &network,
+            &mut jobs,
+        );
+    }
     let state = call.state.lock();
+    assert_eq!(state.peers.len(), 15);
     let pending = &state.peers[&key].early_ice;
     assert_eq!(pending.len(), 1);
     assert_eq!(pending[0].0, 0);

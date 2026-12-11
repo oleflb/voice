@@ -349,8 +349,16 @@ impl View {
                 } else {
                     names.push(Span::raw(match &*lobby.rosters[index].borrow() {
                         None => "unknown".into(),
-                        Some(names) if names.is_empty() => "empty".into(),
-                        Some(names) => names.join(", "),
+                        Some(names) => format!(
+                            "{}/{} · {}",
+                            names.len(),
+                            voice_core::ROOM_CAPACITY,
+                            if names.is_empty() {
+                                "empty".into()
+                            } else {
+                                names.join(", ")
+                            }
+                        ),
                     }));
                 }
                 let selected = index == self.room;
@@ -603,7 +611,12 @@ impl View {
             };
             let block = self.pane(
                 Pane::People,
-                &format!("{}{status}{discovery}", call.room.name),
+                &format!(
+                    "{}/{} · {}{status}{discovery}",
+                    peers.len() + 1,
+                    voice_core::ROOM_CAPACITY,
+                    call.room.name
+                ),
             );
             self.level_area = block.inner(people);
             let selected = self

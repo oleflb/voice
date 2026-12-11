@@ -4,9 +4,16 @@ use std::cell::RefCell;
 // Each call has its own WASM instance on the audio thread. Only this PCM frame crosses into JS.
 thread_local! {
     static PCM: RefCell<[f32; FRAME]> = const { RefCell::new([0.; FRAME]) };
-    static VOICES: RefCell<[Option<Leveler>; 5]> = const { RefCell::new([const { None }; 5]) };
+    static VOICES: RefCell<Vec<Option<Leveler>>> = const { RefCell::new(Vec::new()) };
     static MIX: RefCell<[f32; FRAME]> = const { RefCell::new([0.; FRAME]) };
     static GAIN: RefCell<f32> = const { RefCell::new(1.) };
+}
+
+/// Configure one voice per Web Audio input and return samples per PCM frame.
+#[unsafe(no_mangle)]
+pub extern "C" fn init_mixer(inputs: usize) -> usize {
+    VOICES.with_borrow_mut(|voices| voices.resize_with(inputs, || None));
+    FRAME
 }
 
 #[unsafe(no_mangle)]

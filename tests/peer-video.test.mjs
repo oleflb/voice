@@ -47,7 +47,7 @@ test("browser video sends only when a peer asks to watch, and stops on leave", a
   const { startCall } = await import("../web/peer.js");
   const lifetime = new AbortController();
   t.after(() => lifetime.abort());
-  const receive = startCall({ async send() {}, async announce() {} }, lifetime.signal, "self", () => {});
+  const receive = startCall({ async send() {}, async announce() {} }, lifetime.signal, "self", () => {}, 16);
   receive({ name: "peer", session: "peer", video: true }, { Presence: { dial: true } });
   await flush();
   channel.onopen();

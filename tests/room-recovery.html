@@ -18,7 +18,7 @@ await run(async () => {
   media.getUserMedia = async () => { captures++; throw Error("Stub microphone"); };
   Object.defineProperty(navigator, "mediaDevices", { value: media });
   window.wasmBindings = {
-    valid_name: () => true, room_name: s => s.split(":").at(-1),
+    room_capacity: () => 16, valid_name: () => true, room_name: s => s.split(":").at(-1),
     join: async () => ++joins <= 2 ? new Promise((_, reject) => { rejectJoin = reject; }) : {
       presence_available: () => true,
       next: () => new Promise((_, reject) => { rejectNext = reject; }),

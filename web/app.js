@@ -1,7 +1,7 @@
 import { startCall } from "./peer.js";
 import { refresh } from "./devices.js";
 
-const { create_invite, installation_key, join, room_name, valid_name } =
+const { create_invite, installation_key, join, room_capacity, room_name, valid_name } =
   window.wasmBindings ?? await new Promise(resolve =>
     window.addEventListener("TrunkApplicationStarted", () => resolve(window.wasmBindings), { once: true }));
 
@@ -42,7 +42,7 @@ async function openRoom(active, retryDelay = 1000) {
     retryDelay = 1000;
     clearInterval(rosterTimer);
     report("");
-    receive = startCall(room, signal, name, report);
+    receive = startCall(room, signal, name, report, room_capacity());
     $("text").focus();
   }
   enter = () => {
@@ -106,7 +106,8 @@ function preview(room, queryFailed) {
     if (!available) room.query().catch(queryFailed);
     available = true;
     for (const [id, entry] of roster) if (entry.until < Date.now()) roster.delete(id);
-    $("roster").textContent = [...roster.values()].map(p => p.name).sort().join(", ") || "No one seen yet";
+    const names = [...roster.values()].map(p => p.name).sort().join(", ");
+    $("roster").textContent = `${roster.size}/${room_capacity()} · ${names || "No one seen yet"}`;
   }
   draw();
   function receive(member, update) {

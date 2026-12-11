@@ -356,7 +356,9 @@ fn update_peer(
 ) {
     let mut state = call.state.lock();
     let id = member.session;
-    if state.closed || (!state.peers.contains_key(&id) && state.peers.len() >= 5) {
+    if state.closed
+        || (!state.peers.contains_key(&id) && state.peers.len() >= voice_core::ROOM_CAPACITY - 1)
+    {
         return;
     }
     if !state.peers.contains_key(&id) {

@@ -16,7 +16,7 @@ await run(async signal => {
     createDataChannel(label) { return channel = super.createDataChannel(label); }
   };
   const { startCall } = await import("../web/peer.js");
-  const receive = startCall({ announce: async () => {}, send: async () => {} }, signal, "Self", () => {});
+  const receive = startCall({ announce: async () => {}, send: async () => {} }, signal, "Self", () => {}, 16);
   const member = { session: "other", identity: "other", name: "Other" };
   receive(member, { Presence: { dial: true } });
   await Promise.resolve();

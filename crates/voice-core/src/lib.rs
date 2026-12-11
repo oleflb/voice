@@ -11,6 +11,7 @@ const LEFT: Kind = Kind::Custom(21460);
 const SIGNAL: Kind = Kind::Custom(4459);
 const MEMBERSHIP: Kind = Kind::Custom(4460);
 const TTL: Duration = Duration::from_secs(30);
+pub const ROOM_CAPACITY: usize = 16;
 const MAX_SDP: usize = 24 * 1024;
 
 pub fn new_secret() -> String {
@@ -398,6 +399,11 @@ mod web {
         super::parse_invite(invite)
             .map(|(_, name)| name.to_owned())
             .map_err(error)
+    }
+
+    #[wasm_bindgen]
+    pub fn room_capacity() -> usize {
+        super::ROOM_CAPACITY
     }
 
     #[wasm_bindgen]

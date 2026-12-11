@@ -21,7 +21,7 @@ await run(async signal => {
   const { startCall } = await import("../web/peer.js");
   let offline = true;
   const receive = startCall({ send() {}, async announce() { if (offline) throw Error("offline"); } },
-    signal, "Alice", () => {});
+    signal, "Alice", () => {}, 16);
   const send = text => { $("text").value = text; $("compose").requestSubmit(); };
   for (let n = 0; n < 5; n++) receive({ session: `${n}`, name: `peer${n}` }, { Presence: { dial: true } });
   await new Promise(resolve => setTimeout(resolve, 0));

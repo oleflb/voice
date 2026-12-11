@@ -17,9 +17,12 @@ function valid(text) {
   return typeof text === "string" && text.trim() && !/[\u0000-\u001f\u007f-\u009f]/u.test(text)
     && new TextEncoder().encode(text).length <= 4096;
 }
-export function startCall(room, lifetime, name, status) {
+export function startCall(room, lifetime, name, status, capacity) {
   const stun = new URL(location.href).searchParams.get("stun") ?? "stun.cloudflare.com:3478";
   const peers = new Map();
+  const count = $("participant-count");
+  const updateCount = () => { count.textContent = `${1 + peers.size}/${capacity}`; };
+  updateCount();
   const began = performance.now();
   let mic, nextId = 0, heartbeat;
   let context, loading, mixer, player;
@@ -134,7 +137,7 @@ export function startCall(room, lifetime, name, status) {
     await ctx.audioWorklet.addModule(new URL("./playback.js", import.meta.url));
     if (lifetime.aborted) return;
     mixer = new AudioWorkletNode(ctx, "voice-playback", {
-      numberOfInputs: 5, outputChannelCount: [1], channelCount: 1, channelCountMode: "explicit",
+      numberOfInputs: capacity - 1, outputChannelCount: [1], channelCount: 1, channelCountMode: "explicit",
       processorOptions: { module },
     });
     mixer.onprocessorerror = () => status("Speaker processing stopped. Rejoin the call to restart it.");
@@ -418,7 +421,7 @@ export function startCall(room, lifetime, name, status) {
     if (update === "Query") { publishPresence(); return; }
     let p = peers.get(member.session);
     if (update === "Left") {
-      if (p) { finish(p, "left"); p.row.remove(); peers.delete(member.session); }
+      if (p) { finish(p, "left"); p.row.remove(); peers.delete(member.session); updateCount(); }
       return;
     }
     let attempt = update.Signal?.attempt ?? 0;
@@ -452,7 +455,7 @@ export function startCall(room, lifetime, name, status) {
     }
     if (p && update.Signal && attempt !== p.attempt) return;
     if (!p) {
-      if (peers.size >= 5) return;
+      if (peers.size >= capacity - 1) return;
       const row = append($("peers"), "li", "");
       const name = member.name;
       const button = append(row, "button", "");
@@ -464,6 +467,7 @@ export function startCall(room, lifetime, name, status) {
       p.label.setAttribute("role", "img");
       connection(p);
       peers.set(member.session, p);
+      updateCount();
       if (update.Presence) publishPresence();
     }
     if (update.Presence) p.seen = performance.now();
@@ -483,7 +487,7 @@ export function startCall(room, lifetime, name, status) {
     await publishPresence();
     for (const [id, p] of peers) {
       if (performance.now() - p.seen > 35000 && (!p.pc || p.ended)) {
-        finish(p, "left"); p.row.remove(); peers.delete(id);
+        finish(p, "left"); p.row.remove(); peers.delete(id); updateCount();
       }
     }
     if (!lifetime.aborted) heartbeat = setTimeout(announce, 8000);
@@ -493,6 +497,7 @@ export function startCall(room, lifetime, name, status) {
     if (screen) screen.onclick = camera.onclick = stop.onclick = null;
     ++generation;
     clearInterval(activity);
+    count.textContent = "";
     watchTrack(self, null);
     mic?.stop();
     audioInfo("");

@@ -58,7 +58,7 @@ test("failed mic setup stops capture, and a failed speaker load can retry", asyn
   const { startCall } = await import("../web/peer.js");
   const lifetime = new AbortController();
   t.after(() => lifetime.abort());
-  const receive = startCall({ async announce() {}, async send() {} }, lifetime.signal, "Local", text => { status = text; });
+  const receive = startCall({ async announce() {}, async send() {} }, lifetime.signal, "Local", text => { status = text; }, 16);
   await flush();
   assert.equal(track.readyState, "ended");
   assert.equal($("mic").textContent, "Unmute");

@@ -26,7 +26,7 @@ test("only early ICE is capped, and reconnect drains the right attempt", async t
   const { startCall } = await import("../web/peer.js");
   const lifetime = new AbortController();
   t.after(() => lifetime.abort());
-  const receive = startCall({ async send() {}, async announce() {} }, lifetime.signal, "self", () => {});
+  const receive = startCall({ async send() {}, async announce() {} }, lifetime.signal, "self", () => {}, 16);
   const send = (signal, attempt = 0) => receive({ name: "peer", session: "peer" }, {
     Signal: attempt ? { attempt, signal } : signal,
   });

@@ -13,7 +13,7 @@ try {
     const ctx = new OfflineAudioContext(1, n + 960, 48000);
     await ctx.audioWorklet.addModule("../web/playback.js");
     const node = new AudioWorkletNode(ctx, "voice-playback", {
-      numberOfInputs: 5, outputChannelCount: [1], channelCount: 1, channelCountMode: "explicit",
+      numberOfInputs: 15, outputChannelCount: [1], channelCount: 1, channelCountMode: "explicit",
       processorOptions: { module },
     });
     node.connect(ctx.destination);
@@ -39,6 +39,8 @@ try {
     const muted = await render(scale, [0.5, 0]);
     check(samples.every((x, i) => x === muted[i]), "Muted peer contributes nothing");
   }
+  const lastSlot = await render(1.2, [...Array(14).fill(0), 0.5]);
+  check(lastSlot.some(x => Math.abs(x) > 0.01), "Fifteenth remote voice is audible");
   const overlap = await render(1.2, [1, 1]);
   const peak = overlap.reduce((m, x) => Math.max(m, Math.abs(x)), 0);
   check(peak > 0.9 && peak <= 0.94401, `Overlapping loud voices: peak ${peak.toFixed(4)}`);
