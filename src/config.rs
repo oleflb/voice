@@ -32,9 +32,8 @@ impl Room {
         })
     }
 }
-pub use voice_playback::DEFAULT_PEER_VOLUME;
-
-const MAX_PEER_VOLUME: f32 = 1.0;
+pub const DEFAULT_PEER_VOLUME: f32 = 1.0;
+const MAX_PEER_VOLUME: f32 = 2.0;
 
 #[derive(Clone, Copy)]
 pub enum Volume {
@@ -47,8 +46,6 @@ pub struct Levels {
     pub output: f32,
     pub input: f32,
     pub peers: std::collections::BTreeMap<nostr_sdk::PublicKey, f32>,
-    #[serde(default)]
-    peak_relative: bool,
 }
 
 impl Default for Levels {
@@ -57,7 +54,6 @@ impl Default for Levels {
             output: 1.0,
             input: 1.0,
             peers: Default::default(),
-            peak_relative: true,
         }
     }
 }
@@ -115,12 +111,8 @@ impl Config {
         profile.levels.input = profile.levels.input.clamp(0., 4.);
         profile.levels.output = profile.levels.output.clamp(0., 4.);
         for volume in profile.levels.peers.values_mut() {
-            if !profile.levels.peak_relative {
-                *volume *= DEFAULT_PEER_VOLUME;
-            }
-            *volume = volume.clamp(0.0, 1.0);
+            *volume = volume.clamp(0.0, MAX_PEER_VOLUME);
         }
-        profile.levels.peak_relative = true;
         profile.storage = Some((path, bytes));
         Ok(profile)
     }
@@ -232,28 +224,22 @@ mod tests {
     }
 
     #[test]
-    fn legacy_peer_gain_moves_to_balanced_midpoint_once() -> Result<()> {
+    fn peer_volume_uses_linear_gain_on_disk_and_in_the_ui() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("voice.json");
         let id = nostr_sdk::Keys::generate().public_key();
-        let mut profile = Config::fresh(false);
-        profile.levels.peers.insert(id, 1.0);
+        let mut profile = Config::open_at(path.clone())?;
+        assert_eq!(profile.adjust_volume(Volume::Peer(id), true)?, Some(1.1));
+        profile.levels.peers.insert(id, 3.);
         profile.levels.input = 12.;
         profile.levels.output = -4.;
-        let mut old = serde_json::to_value(profile)?;
-        old["levels"]
-            .as_object_mut()
-            .unwrap()
-            .remove("peak_relative");
-        fs::write(&path, serde_json::to_vec(&old)?)?;
+        profile.persist()?;
         let mut config = Config::open_at(path.clone())?;
-        assert_eq!(config.levels.peers[&id], DEFAULT_PEER_VOLUME);
+        assert_eq!(config.levels.peers[&id], 2.);
+        assert_eq!(config.adjust_volume(Volume::Peer(id), true)?, None);
         assert_eq!((config.levels.input, config.levels.output), (4., 0.));
-        config.persist()?;
-        assert_eq!(
-            Config::open_at(path)?.levels.peers[&id],
-            DEFAULT_PEER_VOLUME
-        );
+        assert_eq!(config.adjust_volume(Volume::Peer(id), false)?, Some(1.9));
+        assert_eq!(Config::open_at(path)?.levels.peers[&id], 1.9);
         Ok(())
     }
 

@@ -432,11 +432,12 @@ export function startCall(room, lifetime, name, status, capacity) {
       const percent = append(label, "span", "");
       const slider = p.slider = append(label, "input", "");
       slider.type = "range";
+      slider.max = "200";
       slider.autofocus = true;
       slider.setAttribute("aria-label", `Volume for ${p.name}`);
-      const key = `voice.volume.${p.member.identity}`;
-      const stored = Number(localStorage.getItem(`${key}.leveled`) ?? Number(localStorage.getItem(key) ?? 1) / 2);
-      slider.value = Math.round(100 * (Number.isFinite(stored) ? Math.min(1, Math.max(0, stored)) : 0.5));
+      const key = `voice.gain.${p.member.identity}`;
+      const stored = Number(localStorage.getItem(key) ?? 1);
+      slider.value = Math.round(100 * (Number.isFinite(stored) ? Math.min(2, Math.max(0, stored)) : 1));
       function showPercent() {
         if (p.slot !== undefined) mixer.port.postMessage({ slot: p.slot, volume: slider.valueAsNumber / 100 });
         percent.textContent = `${slider.value}%`;
@@ -444,7 +445,7 @@ export function startCall(room, lifetime, name, status, capacity) {
       }
       showPercent();
       slider.oninput = () => {
-        localStorage.setItem(`${key}.leveled`, slider.valueAsNumber / 100);
+        localStorage.setItem(key, slider.valueAsNumber / 100);
         showPercent();
       };
     }

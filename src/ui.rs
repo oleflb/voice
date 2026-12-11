@@ -1308,8 +1308,8 @@ mod tests {
         peer.seen = Instant::now() - Duration::from_secs(40);
         call.state.lock().peers.insert(key, peer);
         for (status, label) in [
-            (Status::Reconnecting, "Bob↻50%"),
-            (Status::Connected, "Bob50%"),
+            (Status::Reconnecting, "Bob↻100%"),
+            (Status::Connected, "Bob100%"),
         ] {
             call.state.lock().peers.get_mut(&key).unwrap().status = status;
             let frame = terminal.draw(|f| view.draw(f, &first))?;

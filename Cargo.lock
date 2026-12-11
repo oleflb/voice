@@ -3767,6 +3767,8 @@ dependencies = [
  "signal-hook",
  "socket2",
  "sonora",
+ "sonora-agc2",
+ "sonora-simd",
  "str0m",
  "stun-types",
  "tempfile",
@@ -3794,10 +3796,6 @@ dependencies = [
 [[package]]
 name = "voice-playback"
 version = "0.1.0"
-dependencies = [
- "sonora-agc2",
- "sonora-simd",
-]
 
 [[package]]
 name = "vsimd"

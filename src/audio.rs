@@ -1,5 +1,5 @@
 use crate::call::Call;
-use crate::dsp::capture_processor;
+use crate::dsp::{SpeechDetector, capture_processor};
 use anyhow::{Result, ensure};
 mod receiver;
 use crossbeam_queue::ArrayQueue;
@@ -21,7 +21,7 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-use voice_playback::{BLOCK, FRAME, Leveler, TALK_THRESHOLD, limit_mix, speech_probability, vad};
+use voice_playback::{BLOCK, FRAME, limit_mix, mix_voice};
 
 type Block = [f32; BLOCK];
 
@@ -147,7 +147,7 @@ impl SendGate {
 struct Playout {
     stream: Arc<()>,
     receiver: Receiver,
-    leveler: Leveler,
+    vad: SpeechDetector,
     decoded: [f32; FRAME],
     real_audio: bool,
 }
@@ -247,7 +247,7 @@ pub fn run(
     let mut have_first_half = false;
     let mut frame_started = Instant::now();
     let mut seq = (call.started.elapsed().as_secs_f64() * 50.) as u64;
-    let mut mic_vad = vad();
+    let mut mic_vad = SpeechDetector::new();
     let mut gate = SendGate::default();
     device.device_start()?;
     let notifications = device.get_state_notifier();
@@ -371,7 +371,7 @@ pub fn run(
             let voice = voices.entry(input.id).or_insert_with(|| Playout {
                 stream: input.stream.clone(),
                 receiver: Receiver::new(),
-                leveler: Leveler::default(),
+                vad: SpeechDetector::new(),
                 decoded: [0.; FRAME],
                 real_audio: false,
             });
@@ -384,19 +384,9 @@ pub fn run(
             if have_first_half {
                 voice.real_audio = real;
             } else {
-                let probability = if voice.real_audio || real {
-                    speech_probability(&mut voice.leveler.vad, &voice.decoded)
-                } else {
-                    0.0
-                };
-                input.speaking = probability >= TALK_THRESHOLD;
-                voice
-                    .leveler
-                    .level(&mut voice.decoded, probability, input.volume.unwrap_or(0.0));
-                if input.volume.is_some() {
-                    for (out, sample) in mix.iter_mut().zip(voice.decoded) {
-                        *out += sample;
-                    }
+                input.speaking = (voice.real_audio || real) && voice.vad.is_speech(&voice.decoded);
+                if let Some(volume) = input.volume {
+                    mix_voice(&mut mix, &voice.decoded, volume);
                 }
             }
         }
@@ -437,7 +427,7 @@ pub fn run(
             continue;
         }
         drop(state);
-        let talking = speech_probability(&mut mic_vad, &mic_frame) >= TALK_THRESHOLD;
+        let talking = mic_vad.is_speech(&mic_frame);
         gate.queue(frame_started, mic_frame, talking);
         if gate.tail == 0 {
             continue;
@@ -566,18 +556,15 @@ mod tests {
     }
 
     #[test]
-    fn sustained_quiet_speech_recovers_after_a_loud_sound() -> Result<()> {
-        for agc in [false, true] {
+    fn quiet_speech_is_boosted_on_capture_not_playback() -> Result<()> {
+        let mut energy = [[0.; 2]; 2]; // [sender AGC off/on][first/settled phrase]
+        for (sum, agc) in energy.iter_mut().zip([false, true]) {
             let mut capture = capture_processor(false, agc);
             let mut encoder = voice_encoder()?;
             let mut voice = Receiver::new();
-            let mut leveler = Leveler::default();
             let mut seq = 0;
-            let mut limiter = 1.;
-            let mut energy = [[0.; 2]; 3];
-            for (pass, scale) in [0.06, 1.2, 0.06].into_iter().enumerate() {
-                let repeats = if pass == 1 { 1 } else { 20 };
-                for (repeat, raw) in (0..repeats).flat_map(|r| phrase(scale).map(move |f| (r, f))) {
+            for repeat in 0..10 {
+                for raw in phrase(0.08) {
                     let mut clean = [0.; FRAME];
                     for (src, dst) in raw
                         .as_chunks::<BLOCK>()
@@ -589,78 +576,65 @@ mod tests {
                     }
                     let mut packet = [0; 1192];
                     let n = encoder.encode(&clean, FRAME, &mut packet)?;
-                    let mut decoded = decode_frame(&mut voice, &mut seq, &packet[..n]);
-                    if repeat + 1 == repeats {
-                        energy[pass][0] += decoded.iter().map(|x| x * x).sum::<f32>();
-                    }
-                    let p = speech_probability(&mut leveler.vad, &decoded);
-                    leveler.level(&mut decoded, p, crate::config::DEFAULT_PEER_VOLUME);
-                    limit_mix(&mut decoded, 1., &mut limiter);
-                    if repeat + 1 == repeats {
-                        energy[pass][1] += decoded.iter().map(|x| x * x).sum::<f32>();
+                    let decoded = decode_frame(&mut voice, &mut seq, &packet[..n]);
+                    if repeat == 0 || repeat == 9 {
+                        sum[usize::from(repeat != 0)] += decoded.iter().map(|x| x * x).sum::<f32>();
                     }
                 }
             }
-            let delta = |i: usize| 10. * (energy[2][i] / energy[0][i]).log10();
-            eprintln!(
-                "agc={agc}, decoded {:.1} dB, playback {:.1} dB",
-                delta(0),
-                delta(1)
+        }
+        for (i, (off, on)) in energy[0].into_iter().zip(energy[1]).enumerate() {
+            let lift = 10. * (on / off).log10();
+            assert!(
+                lift > 6.,
+                "phrase {i}: sender AGC lifted decoded speech by {lift:.1} dB"
             );
-            assert!(delta(1).abs() <= 3.);
         }
         Ok(())
     }
 
     #[test]
-    fn quiet_first_phrase_is_leveled_after_opus_at_both_slider_positions() -> Result<()> {
+    fn join_and_resume_preserve_decoded_speech_at_unity() -> Result<()> {
         let mut encoder = voice_encoder()?;
-        let mut detector = vad();
+        let mut voice = Receiver::new();
+        let mut seq = 0;
+        // Quiet talker, a one-second pause, then the same phrase at normal level.
+        let mut limiter = 1.;
+        for raw in phrase(0.03)
+            .chain(std::iter::repeat_n([0.; FRAME], 50))
+            .chain(phrase(0.6))
+        {
+            let mut packet = [0; 1192];
+            let n = encoder.encode(&raw, FRAME, &mut packet)?;
+            let decoded = decode_frame(&mut voice, &mut seq, &packet[..n]);
+            let mut mix = [0.; FRAME];
+            mix_voice(&mut mix, &decoded, crate::config::DEFAULT_PEER_VOLUME);
+            limit_mix(&mut mix, 1., &mut limiter);
+            assert_eq!(
+                mix, decoded,
+                "playback changed a below-ceiling speech frame"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn quiet_first_phrase_keeps_its_onset_through_send_gate() {
+        let mut detector = SpeechDetector::new();
         let mut gate = SendGate::default();
         let began = Instant::now();
-        let mut first_sent = None;
-        let mut listeners = [Receiver::new(), Receiver::new()];
-        let mut seqs = [0; 2];
-        let mut levelers = [Leveler::default(), Leveler::default()];
-        let mut limiters = [1.; 2];
-        let mut energy = [0.; 3];
-        for (i, frame) in phrase(0.08).take(40).enumerate() {
-            let at = began + Duration::from_millis(i as u64 * 20);
-            let talking = speech_probability(&mut detector, &frame) >= TALK_THRESHOLD;
-            gate.queue(at, frame, talking);
-            if gate.tail == 0 {
-                continue;
-            }
-            for (at, frame) in gate.pending.drain(..) {
-                first_sent.get_or_insert(at);
-                let mut packet = [0; 1192];
-                let n = encoder.encode(&frame, FRAME, &mut packet)?;
-                let packet = &packet[..n];
-                for (i, listener) in listeners.iter_mut().enumerate() {
-                    let mut decoded = decode_frame(listener, &mut seqs[i], packet);
-                    if i == 0 {
-                        energy[0] += decoded.iter().map(|x| x * x).sum::<f32>();
-                    }
-                    let p = speech_probability(&mut levelers[i].vad, &decoded);
-                    levelers[i].level(&mut decoded, p, [0.5, 1.0][i]);
-                    limit_mix(&mut decoded, 1., &mut limiters[i]);
-                    assert!(decoded.iter().all(|x| x.abs() <= 1.000001));
-                    energy[i + 1] += decoded.iter().map(|x| x * x).sum::<f32>();
-                }
+        for (i, frame) in phrase(0.08).enumerate() {
+            gate.queue(
+                began + Duration::from_millis(i as u64 * 20),
+                frame,
+                detector.is_speech(&frame),
+            );
+            if gate.tail != 0 {
+                assert_eq!(gate.pending.front().unwrap().0, began);
+                return;
             }
         }
-        assert_eq!(
-            first_sent,
-            Some(began),
-            "gate lost the onset of the quiet phrase"
-        );
-        let auto_db = 10. * (energy[1] / energy[0]).log10();
-        let slider_db = 10. * (energy[2] / energy[1]).log10();
-        assert!(
-            auto_db > 9. && slider_db > 4.,
-            "auto: {auto_db:.1} dB, slider: {slider_db:.1} dB"
-        );
-        Ok(())
+        panic!("quiet phrase was never sent");
     }
 
     #[test]

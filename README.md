@@ -23,7 +23,7 @@ Run `voice` and enter your display name. Both you and your friends need internet
 2. **Join the call.** Select the room with the arrow keys and press `Enter`.
 3. **Talk or type.** Press `m` to mute or unmute, or `t` to open chat. In chat, `Enter` sends and `Esc` goes back. Outside chat, press `Esc` then `y` to leave the call.
 
-In both clients, **50% participant volume** is the balanced speech level. Go higher to boost a quiet speaker, or set it to zero to silence that person for yourself.
+Both clients level the microphone on capture by default. **100% participant volume** plays a person as received; 0% silences them for you and 200% doubles their signal. A limiter protects the combined output from clipping.
 
 The terminal uses NetEq to adapt playback delay separately for each speaker; the web client uses the browser’s WebRTC audio receiver. Neither changes the audio format on the wire. In terminal participant details, **Audio send queue drops** counts frames your client could not enqueue for that peer on the current connection, not packets lost on the network.
 

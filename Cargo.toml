@@ -26,6 +26,8 @@ ratatui = { version = "0.30", default-features = false, features = ["crossterm",
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sonora = "0.3"
+sonora-agc2 = "0.3"
+sonora-simd = "0.3"
 tempfile = "3"
 tokio = { version = "1", features = ["io-util", "net", "macros", "process", "rt-multi-thread", "sync", "time"] }
 unicode-segmentation = "1"
