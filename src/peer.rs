@@ -506,11 +506,11 @@ impl Link {
                     && p.attempt == self.attempt
                     && !p.muted
                 {
-                    p.packets
-                        .insert(m.time.numer(), bytes::Bytes::from_owner(m.data));
-                    if p.packets.len() > 32 {
-                        p.packets.pop_first();
+                    // Bounded handoff, not a second jitter buffer. Keep arrival order.
+                    if p.packets.len() >= 32 {
+                        p.packets.pop_front();
                     }
+                    p.packets.push_back(m.into());
                 }
             }
             Event::MediaData(m) if self.video == Some(m.mid) => {
@@ -585,7 +585,6 @@ impl Link {
                             p.muted = muted;
                             p.audio_stream = Arc::new(());
                             p.packets.clear();
-                            p.jitter = Default::default();
                         }
                     }
                     Ok(Message::Video { sharing, watching }) if self.video.is_some() => {
@@ -864,7 +863,7 @@ pub(crate) fn new_rtc(now: Instant) -> Rtc {
         .clear_codecs()
         .enable_opus(true, false)
         .enable_vp8(true)
-        // The mixer owns the playout deadline, including reordering and loss concealment.
+        // Deliver Opus in arrival order; NetEq owns reordering and playout deadlines.
         .set_reordering_size_audio(0)
         .build(now)
 }

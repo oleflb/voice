@@ -387,7 +387,7 @@ async fn native_video_yields_to_audio_under_congestion() -> Result<()> {
             .peers
             .values()
             .find(|p| p.member.name == "Native")
-            .and_then(|p| p.packets.last_key_value().map(|(ticks, _)| *ticks))
+            .and_then(|p| p.packets.back().map(|p| u64::from(p.header.timestamp)))
     };
     let before = audio_tick().unwrap_or(0);
     tokio::time::timeout(

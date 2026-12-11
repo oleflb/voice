@@ -1,9 +1,8 @@
 use crate::{
-    audio::Jitter,
+    audio::ReceivedAudio,
     config::{Levels, Room},
     peer::{AudioFrame, Command},
 };
-use bytes::Bytes;
 use nostr_sdk::PublicKey;
 use parking_lot::Mutex;
 use std::{
@@ -31,8 +30,7 @@ pub struct Peer {
     pub local_mute: bool,
     pub volume: f32,
     pub last_speech: Option<Instant>,
-    pub packets: BTreeMap<u64, Bytes>,
-    pub jitter: Jitter,
+    pub packets: VecDeque<ReceivedAudio>,
     pub audio_send_drops: u64,
     pub audio_stream: Arc<()>,
     pub control: Option<mpsc::Sender<Command>>,
@@ -90,8 +88,7 @@ impl Peer {
             local_mute: false,
             volume,
             last_speech: None,
-            packets: BTreeMap::new(),
-            jitter: Jitter::default(),
+            packets: VecDeque::new(),
             audio_send_drops: 0,
             audio_stream: Arc::new(()),
             control: None,

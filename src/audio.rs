@@ -1,7 +1,7 @@
 use crate::call::Call;
 use crate::dsp::capture_processor;
 use anyhow::{Result, ensure};
-use bytes::Bytes;
+mod receiver;
 use crossbeam_queue::ArrayQueue;
 use maudio::{
     audio::sample_rate::SampleRate,
@@ -11,7 +11,9 @@ use maudio::{
     device::device_id::DeviceId,
 };
 use nostr_sdk::PublicKey;
-use rusty_opus::{Application, OpusDecoder, OpusEncoder};
+pub use receiver::ReceivedAudio;
+use receiver::Receiver;
+use rusty_opus::{Application, OpusEncoder};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -122,9 +124,6 @@ pub const SEND_QUEUE_FRAMES: usize = PREROLL_FRAMES + 1 + 2;
 pub const MAX_SEND_AGE: Duration =
     Duration::from_millis(((PREROLL_FRAMES + 1 + SEND_QUEUE_FRAMES) * 20) as u64);
 
-const RESYNC_GAP: u64 = 8;
-const CONCEAL_FRAMES: u8 = 3;
-
 #[derive(Default)]
 struct SendGate {
     tail: u8,
@@ -146,118 +145,19 @@ impl SendGate {
 }
 
 struct Playout {
-    buffered: VecDeque<f32>,
-    decoder: OpusDecoder,
+    stream: Arc<()>,
+    receiver: Receiver,
     leveler: Leveler,
-    stream: Option<Arc<()>>,
-}
-
-#[derive(Default)]
-pub struct Jitter {
-    next: Option<u64>,
-    missing: u8,
-}
-
-impl Playout {
-    fn new() -> Result<Self> {
-        let decoder = OpusDecoder::new(48_000, 1)?;
-        Ok(Self {
-            buffered: VecDeque::new(),
-            decoder,
-            leveler: Leveler::default(),
-            stream: None,
-        })
-    }
-
-    fn decode(&mut self, packet: &Bytes) -> Option<[f32; FRAME]> {
-        let mut decoded = [0.0; FRAME];
-        let count = self.decoder.decode(packet, FRAME, &mut decoded);
-        matches!(count, Ok(FRAME)).then_some(decoded)
-    }
-
-    fn render(&mut self, packets: &[(Bytes, usize)]) -> Option<[f32; FRAME]> {
-        if self.buffered.is_empty()
-            && let [(packet, FRAME)] = packets
-        {
-            return self.decode(packet);
-        }
-        // WebRTC may negotiate Opus packets shorter or longer than the mixer's 20 ms.
-        let mut decoded = [0.; 5760];
-        for (packet, samples) in packets {
-            if self.decoder.decode(packet, *samples, &mut decoded) != Ok(*samples) {
-                decoded[..*samples].fill(0.);
-            }
-            self.buffered.extend(&decoded[..*samples]);
-        }
-        if self.buffered.is_empty() {
-            return None;
-        }
-        Some(std::array::from_fn(|_| {
-            self.buffered.pop_front().unwrap_or(0.)
-        }))
-    }
-}
-
-impl Jitter {
-    fn packet(&mut self, packets: &mut BTreeMap<u64, Bytes>) -> Option<(Bytes, usize)> {
-        if let Some(next) = self.next {
-            packets.retain(|&sequence, _| sequence >= next);
-        }
-        let first = packets.keys().next().copied();
-        let seq = match (self.next, first) {
-            (Some(next), Some(first))
-                if first.saturating_sub(next) >= RESYNC_GAP * FRAME as u64 =>
-            {
-                first
-            }
-            (Some(next), _) => next,
-            (None, Some(first)) if packets.len() >= 2 => first,
-            _ => return None,
-        };
-        let packet = packets.remove(&seq).unwrap_or_default();
-        // An empty Opus packet conceals one missing frame without restarting playout.
-        self.missing = if packet.is_empty() {
-            self.missing.saturating_add(1)
-        } else {
-            0
-        };
-        if self.missing > CONCEAL_FRAMES {
-            self.next = None;
-            return None;
-        }
-        let samples = if let Some(&toc) = packet.first() {
-            use rusty_opus::repacketizer::{nb_frames, samples_per_frame};
-            let n = nb_frames(&packet).unwrap_or(0) * samples_per_frame(toc, 48000);
-            if !(120..=5760).contains(&n) {
-                self.next = None;
-                return None;
-            }
-            n as usize
-        } else {
-            let gap = first.map_or(FRAME as u64, |t| t.saturating_sub(seq));
-            // Conceal legal 2.5 ms quanta until the next packet's exact RTP timestamp.
-            ((gap.min(FRAME as u64) as usize / 120).max(1)) * 120
-        };
-        self.next = seq.checked_add(samples as u64);
-        Some((packet, samples))
-    }
+    decoded: [f32; FRAME],
+    real_audio: bool,
 }
 
 struct MixInput {
     id: PublicKey,
     stream: Arc<()>,
     volume: Option<f32>,
-    packets: Vec<(Bytes, usize)>,
+    packets: VecDeque<ReceivedAudio>,
     speaking: bool,
-}
-
-fn decoder_for(voices: &mut BTreeMap<PublicKey, Playout>, id: PublicKey) -> Result<&mut Playout> {
-    use std::collections::btree_map::Entry;
-
-    match voices.entry(id) {
-        Entry::Occupied(entry) => Ok(entry.into_mut()),
-        Entry::Vacant(entry) => Ok(entry.insert(Playout::new()?)),
-    }
 }
 
 fn duplex_device() -> DuplexDeviceBuilder<f32, f32> {
@@ -377,6 +277,11 @@ pub fn run(
         if stop.load(Ordering::Acquire) || state.closed {
             return Ok(());
         }
+        // A stopped device has no playout clock. Never feed audio left over
+        // from the previous worker into the new stream's NetEq instance.
+        for peer in state.peers.values_mut() {
+            peer.packets.clear();
+        }
         state.audio_available = true;
         state.redraw = true;
         state.set_mic(mic_enabled);
@@ -441,38 +346,21 @@ pub fn run(
             };
         }
         have_first_half = !have_first_half;
-        if have_first_half {
-            continue;
-        }
         let master = state.levels.output;
-        voices.retain(|id, voice| {
-            state.peers.get(id).is_some_and(|p| {
-                voice
-                    .stream
-                    .as_ref()
-                    .is_some_and(|s| Arc::ptr_eq(s, &p.audio_stream))
-            })
+        voices.retain(|id, v| {
+            state
+                .peers
+                .get(id)
+                .is_some_and(|p| !p.muted && Arc::ptr_eq(&v.stream, &p.audio_stream))
         });
         inputs.clear();
         for (id, peer) in &mut state.peers {
-            if !peer.muted {
-                let mut available = voices.get(id).map_or(0, |v| v.buffered.len());
-                let mut packets = Vec::new();
-                while available < FRAME {
-                    let Some(part) = peer.jitter.packet(&mut peer.packets) else {
-                        break;
-                    };
-                    available += part.1;
-                    packets.push(part);
-                }
-                if available == 0 {
-                    continue;
-                }
+            if !peer.muted && (!peer.packets.is_empty() || voices.contains_key(id)) {
                 inputs.push(MixInput {
                     id: *id,
                     stream: peer.audio_stream.clone(),
                     volume: (!peer.local_mute).then_some(peer.volume),
-                    packets,
+                    packets: std::mem::take(&mut peer.packets),
                     speaking: false,
                 });
             }
@@ -480,26 +368,40 @@ pub fn run(
         drop(state);
         let mut mix = [0.0; FRAME];
         for input in &mut inputs {
-            let voice = decoder_for(&mut voices, input.id)?;
-            voice.stream.get_or_insert_with(|| input.stream.clone());
-            if let Some(mut decoded) = voice.render(&input.packets) {
-                let probability = if !input.packets.is_empty()
-                    && input.packets.iter().all(|(p, _)| p.is_empty())
-                {
-                    0.0
+            let voice = voices.entry(input.id).or_insert_with(|| Playout {
+                stream: input.stream.clone(),
+                receiver: Receiver::new(),
+                leveler: Leveler::default(),
+                decoded: [0.; FRAME],
+                real_audio: false,
+            });
+            for packet in input.packets.drain(..) {
+                voice.receiver.insert(packet);
+            }
+            let real = voice
+                .receiver
+                .render(&mut voice.decoded[offset..offset + BLOCK]);
+            if have_first_half {
+                voice.real_audio = real;
+            } else {
+                let probability = if voice.real_audio || real {
+                    speech_probability(&mut voice.leveler.vad, &voice.decoded)
                 } else {
-                    speech_probability(&mut voice.leveler.vad, &decoded)
+                    0.0
                 };
                 input.speaking = probability >= TALK_THRESHOLD;
                 voice
                     .leveler
-                    .level(&mut decoded, probability, input.volume.unwrap_or(0.0));
+                    .level(&mut voice.decoded, probability, input.volume.unwrap_or(0.0));
                 if input.volume.is_some() {
-                    for (out, sample) in mix.iter_mut().zip(decoded) {
+                    for (out, sample) in mix.iter_mut().zip(voice.decoded) {
                         *out += sample;
                     }
                 }
             }
+        }
+        if have_first_half {
+            continue;
         }
         limit_mix(&mut mix, master, &mut limiter_gain);
         // Discard a stale mix rather than queue audio after a mute or reconnect.
@@ -625,23 +527,30 @@ mod tests {
         }
     }
 
-    #[test]
-    fn timestamp_gap_does_not_discard_first_resumed_frame() {
-        let first = Bytes::from_static(b"\xf8a");
-        let mut jitter = Jitter {
-            next: Some(101),
-            ..Default::default()
-        };
-        let mut packets = BTreeMap::new();
-        for _ in 0..CONCEAL_FRAMES {
-            assert_eq!(jitter.packet(&mut packets), Some((Bytes::new(), FRAME)));
+    fn received(seq: u16, timestamp: u32, data: &[u8]) -> ReceivedAudio {
+        ReceivedAudio {
+            header: neteq::RtpHeader {
+                sequence_number: seq,
+                timestamp,
+                payload_type: 109,
+                ssrc: 1,
+                marker_bit: false,
+            },
+            arrived: Instant::now(),
+            data: Arc::from(data),
         }
-        packets.insert(
-            101 + (RESYNC_GAP + u64::from(CONCEAL_FRAMES)) * FRAME as u64,
-            first.clone(),
-        );
-        assert_eq!(jitter.packet(&mut packets), Some((first, FRAME)));
     }
+
+    fn decode_frame(voice: &mut Receiver, seq: &mut u16, data: &[u8]) -> [f32; FRAME] {
+        voice.insert(received(*seq, u32::from(*seq) * FRAME as u32, data));
+        *seq += 1;
+        let mut frame = [0.; FRAME];
+        for block in frame.chunks_mut(BLOCK) {
+            voice.render(block);
+        }
+        frame
+    }
+
     fn phrase(scale: f32) -> impl Iterator<Item = [f32; FRAME]> {
         let pcm = include_bytes!("audio/fixtures/first-phrase.s16le");
         pcm.as_chunks::<{ FRAME / 3 * 2 }>()
@@ -661,7 +570,9 @@ mod tests {
         for agc in [false, true] {
             let mut capture = capture_processor(false, agc);
             let mut encoder = voice_encoder()?;
-            let mut voice = Playout::new()?;
+            let mut voice = Receiver::new();
+            let mut leveler = Leveler::default();
+            let mut seq = 0;
             let mut limiter = 1.;
             let mut energy = [[0.; 2]; 3];
             for (pass, scale) in [0.06, 1.2, 0.06].into_iter().enumerate() {
@@ -678,14 +589,12 @@ mod tests {
                     }
                     let mut packet = [0; 1192];
                     let n = encoder.encode(&clean, FRAME, &mut packet)?;
-                    let mut decoded = voice.decode(&Bytes::copy_from_slice(&packet[..n])).unwrap();
+                    let mut decoded = decode_frame(&mut voice, &mut seq, &packet[..n]);
                     if repeat + 1 == repeats {
                         energy[pass][0] += decoded.iter().map(|x| x * x).sum::<f32>();
                     }
-                    let p = speech_probability(&mut voice.leveler.vad, &decoded);
-                    voice
-                        .leveler
-                        .level(&mut decoded, p, crate::config::DEFAULT_PEER_VOLUME);
+                    let p = speech_probability(&mut leveler.vad, &decoded);
+                    leveler.level(&mut decoded, p, crate::config::DEFAULT_PEER_VOLUME);
                     limit_mix(&mut decoded, 1., &mut limiter);
                     if repeat + 1 == repeats {
                         energy[pass][1] += decoded.iter().map(|x| x * x).sum::<f32>();
@@ -710,7 +619,9 @@ mod tests {
         let mut gate = SendGate::default();
         let began = Instant::now();
         let mut first_sent = None;
-        let mut listeners = [Playout::new()?, Playout::new()?];
+        let mut listeners = [Receiver::new(), Receiver::new()];
+        let mut seqs = [0; 2];
+        let mut levelers = [Leveler::default(), Leveler::default()];
         let mut limiters = [1.; 2];
         let mut energy = [0.; 3];
         for (i, frame) in phrase(0.08).take(40).enumerate() {
@@ -724,14 +635,14 @@ mod tests {
                 first_sent.get_or_insert(at);
                 let mut packet = [0; 1192];
                 let n = encoder.encode(&frame, FRAME, &mut packet)?;
-                let packet = Bytes::copy_from_slice(&packet[..n]);
+                let packet = &packet[..n];
                 for (i, listener) in listeners.iter_mut().enumerate() {
-                    let mut decoded = listener.decode(&packet).unwrap();
+                    let mut decoded = decode_frame(listener, &mut seqs[i], packet);
                     if i == 0 {
                         energy[0] += decoded.iter().map(|x| x * x).sum::<f32>();
                     }
-                    let p = speech_probability(&mut listener.leveler.vad, &decoded);
-                    listener.leveler.level(&mut decoded, p, [0.5, 1.0][i]);
+                    let p = speech_probability(&mut levelers[i].vad, &decoded);
+                    levelers[i].level(&mut decoded, p, [0.5, 1.0][i]);
                     limit_mix(&mut decoded, 1., &mut limiters[i]);
                     assert!(decoded.iter().all(|x| x.abs() <= 1.000001));
                     energy[i + 1] += decoded.iter().map(|x| x * x).sum::<f32>();
@@ -892,60 +803,58 @@ mod tests {
     }
     #[test]
     fn mixed_opus_durations_follow_the_rtp_clock() -> Result<()> {
-        let mut packets = BTreeMap::new();
         let mut encoder = voice_encoder()?;
-        let mut at = 23_009; // RTP time need not be aligned to a mixer frame.
-        for count in [480, 480, 1920] {
-            let mut data = [0; 1200];
+        let mut voice = Receiver::new();
+        let mut at = u32::MAX - 1500;
+        let mut audible = 0;
+        for (i, count) in [480, 480, 1920].into_iter().cycle().take(30).enumerate() {
             let sine: Vec<_> = (0..count).map(|i| (i as f32 * 0.04).sin() * 0.2).collect();
+            let mut data = [0; 1200];
             let n = encoder.encode(&sine, count, &mut data)?;
-            packets.insert(at, Bytes::copy_from_slice(&data[..n]));
-            at += count as u64;
-        }
-        let mut jitter = Jitter::default();
-        let mut voice = Playout::new()?;
-        for _ in 0..3 {
-            let mut parts = Vec::new();
-            let mut samples = voice.buffered.len();
-            while samples < FRAME {
-                let part = jitter.packet(&mut packets).expect("complete packet");
-                assert!(!part.0.is_empty(), "unexpected packet loss");
-                samples += part.1;
-                parts.push(part);
+            voice.insert(received((65530u16).wrapping_add(i as u16), at, &data[..n]));
+            at = at.wrapping_add(count as u32);
+            for _ in 0..count / BLOCK {
+                let mut out = [0.; BLOCK];
+                voice.render(&mut out);
+                audible += usize::from(speaking(&out));
             }
-            assert!(speaking(&voice.render(&parts).expect("20 ms of speech")));
         }
-        assert!(voice.buffered.is_empty() && packets.is_empty());
-        assert_eq!(jitter.next, Some(at));
+        assert!(audible >= 57, "{audible}/60 audible blocks across RTP wrap");
         Ok(())
     }
+
     #[test]
-    fn a_single_late_packet_does_not_restart_playout() -> Result<()> {
-        let samples = std::array::from_fn::<_, FRAME, _>(|i| (i as f32 * 0.11).sin() * 0.2);
-        let mut encoder = OpusEncoder::new(48_000, 1, Application::Voip)?;
-        let mut buffer = [0; 1192];
-        let mut encoded = Vec::new();
-        for _ in 0..5 {
-            let size = encoder.encode(&samples, FRAME, &mut buffer)?;
-            encoded.push(Bytes::copy_from_slice(&buffer[..size]));
+    fn real_loss_and_a_gated_pause_do_not_silence_resumed_speech() -> Result<()> {
+        let mut encoder = voice_encoder()?;
+        let samples = std::array::from_fn::<_, FRAME, _>(|i| (i as f32 * 0.04).sin() * 0.2);
+        let mut voice = Receiver::new();
+        let mut seq = 0;
+        let mut resumed = 0;
+        for frame in 0..180 {
+            let mut data = [0; 1200];
+            // Lost RTP: sequence and time advance. Suppressed silence: only time advances.
+            if !(35..135).contains(&frame) {
+                let size = encoder.encode(&samples, FRAME, &mut data)?;
+                if frame != 20 {
+                    voice.insert(received(seq, frame * FRAME as u32, &data[..size]));
+                }
+                seq += 1;
+            }
+            for _ in 0..2 {
+                let mut out = [0.; BLOCK];
+                let real = voice.render(&mut out);
+                if frame == 130 {
+                    assert!(
+                        !real && !speaking(&out),
+                        "concealment persisted into silence"
+                    );
+                }
+                if frame >= 135 && real && speaking(&out) {
+                    resumed += 1;
+                }
+            }
         }
-        let mut packets = BTreeMap::from([(0, encoded[0].clone()), (960, encoded[1].clone())]);
-        let mut voice = Playout::new()?;
-        let mut jitter = Jitter::default();
-        let mut frame = |packets: &mut _| voice.render(&[jitter.packet(packets)?]);
-        assert!(frame(&mut packets).is_some());
-        assert!(frame(&mut packets).is_some());
-        assert!(speaking(
-            &frame(&mut packets).expect("packet loss concealment")
-        ));
-        packets.insert(1920, encoded[2].clone()); // too late; never replay it
-        packets.insert(2880, encoded[3].clone());
-        assert!(frame(&mut packets).is_some());
-        assert!(packets.is_empty());
-        for _ in 0..3 {
-            assert!(frame(&mut packets).is_some());
-        }
-        assert!(frame(&mut packets).is_none());
+        assert!(resumed >= 80, "only {resumed}/90 resumed speech blocks");
         Ok(())
     }
 
@@ -973,7 +882,7 @@ mod tests {
                             to.handle_input(Input::Receive(now, packet))?;
                         }
                         Output::Event(Event::MediaData(data)) => {
-                            packets.insert(data.time.numer(), Bytes::from_owner(data.data));
+                            packets.insert(data.time.numer(), ReceivedAudio::from(data));
                         }
                         _ => {}
                     }
@@ -1035,15 +944,13 @@ mod tests {
             "str0m held audio after a single lost packet: {:?}",
             packets.keys().collect::<Vec<_>>()
         );
-        let mut jitter = Jitter::default();
-        let mut playout = Playout::new()?;
-        for concealed in [false, false, true, false] {
-            let part = jitter
-                .packet(&mut packets)
-                .context("missing playout frame")?;
-            assert_eq!(part.0.is_empty(), concealed);
-            assert!(playout.render(&[part]).is_some());
-        }
+        assert_eq!(
+            packets
+                .values()
+                .map(|p| p.header.sequence_number)
+                .collect::<Vec<_>>(),
+            [10, 11, 13]
+        );
         Ok(())
     }
 
@@ -1051,16 +958,10 @@ mod tests {
     fn speech_survives_opus_round_trip() {
         let samples = std::array::from_fn::<_, FRAME, _>(|i| (i as f32 * 0.11).sin() * 0.2);
         let mut encoder = OpusEncoder::new(48_000, 1, Application::Voip).unwrap();
-        let mut decoder = Playout::new().unwrap().decoder;
+        let mut voice = Receiver::new();
         let mut packet = [0; 1192];
         let size = encoder.encode(&samples, FRAME, &mut packet).unwrap();
-        let mut decoded = [0.0; FRAME];
-        assert_eq!(
-            decoder
-                .decode(&packet[..size], FRAME, &mut decoded)
-                .unwrap(),
-            FRAME
-        );
+        let decoded = decode_frame(&mut voice, &mut 0, &packet[..size]);
         assert!(speaking(&decoded));
     }
 }

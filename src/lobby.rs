@@ -494,7 +494,6 @@ fn update_peer(
     p.sharing = false;
     p.viewer.send_replace(None);
     p.audio_stream = Arc::new(());
-    p.jitter = Default::default();
     p.audio_send_drops = 0;
     let (tx, rx) = mpsc::channel(64);
     for (id, candidate) in p.early_ice.drain(..) {

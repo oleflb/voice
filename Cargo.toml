@@ -11,10 +11,10 @@ edition = "2024"
 voice-core = { path = "crates/voice-core" }
 voice-playback = { path = "crates/voice-playback" }
 anyhow = "1"
-bytes = "1"
 crossterm = { version = "0.29", features = ["osc52"] }
 directories = "6"
 netdev = { version = "0.48", default-features = false }
+neteq = { version = "1.0.4", default-features = false, features = ["ropus"] }
 crossbeam-queue = "0.3"
 str0m = { version = "0.25", default-features = false, features = ["rust-crypto"] }
 stun-types = "2"
@@ -54,4 +54,11 @@ opt-level = 2
 opt-level = 2
 
 [profile.dev.package.sonora-agc2]
+opt-level = 2
+
+# Keep the real-time receive path within its 10 ms budget in development too.
+[profile.dev.package.neteq]
+opt-level = 2
+
+[profile.dev.package.ropus]
 opt-level = 2

@@ -25,7 +25,7 @@ Run `voice` and enter your display name. Both you and your friends need internet
 
 In both clients, **50% participant volume** is the balanced speech level. Go higher to boost a quiet speaker, or set it to zero to silence that person for yourself.
 
-In terminal participant details, **Audio send queue drops** counts frames your client could not enqueue for that peer on the current connection, not packets lost on the network.
+The terminal uses NetEq to adapt playback delay separately for each speaker; the web client uses the browser’s WebRTC audio receiver. Neither changes the audio format on the wire. In terminal participant details, **Audio send queue drops** counts frames your client could not enqueue for that peer on the current connection, not packets lost on the network.
 
 ## Room size and connection details
 
