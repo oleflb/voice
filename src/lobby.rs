@@ -31,6 +31,7 @@ pub struct Lobby {
     capture: audio::CaptureOptions,
     worker: Option<(Arc<AtomicBool>, thread::JoinHandle<()>)>,
     capture_requested: bool,
+    audio_pending: bool,
 }
 
 impl Lobby {
@@ -44,6 +45,7 @@ impl Lobby {
             departures: JoinSet::new(),
             worker: None,
             capture_requested: false,
+            audio_pending: false,
         };
         for room in lobby.config.rooms.clone() {
             lobby.watch(room);
@@ -119,26 +121,32 @@ impl Lobby {
         Ok(true)
     }
     fn stop_worker(&mut self) {
-        if let Some((stop, worker)) = self.worker.take() {
+        if let Some((stop, worker)) = &self.worker {
             stop.store(true, Ordering::Release);
             worker.thread().unpark();
-            let _ = worker.join();
         }
     }
     fn start_audio(&mut self, call: Arc<Call>, mic: bool) -> Result<()> {
         self.stop_worker();
         self.capture_requested = mic;
+        self.audio_pending = true;
+        call.state.lock().set_mic(false);
+        self.update_audio()
+    }
+    fn spawn_audio(&mut self, call: Arc<Call>, mic: bool) -> Result<()> {
         let stop = Arc::new(AtomicBool::new(false));
         let flag = stop.clone();
         let options = self.capture;
         let devices = self.config.devices.clone();
-        call.state.lock().set_mic(false);
         let worker = thread::Builder::new()
             .name("voice-audio".into())
             .stack_size(8 << 20)
             .spawn(move || {
                 if let Err(e) = audio::run(&call, options, mic, &devices, &flag) {
                     let mut state = call.state.lock();
+                    if flag.load(Ordering::Acquire) || state.closed {
+                        return;
+                    }
                     state.audio_available = false;
                     state.redraw = true;
                     state.set_mic(false);
@@ -149,28 +157,29 @@ impl Lobby {
         Ok(())
     }
     pub fn toggle_mic(&mut self, call: Arc<Call>) -> Result<()> {
-        let enable = !self.mic_requested();
+        let enable = !self.capture_requested;
         self.start_audio(call, enable)
     }
     pub fn update_audio(&mut self) -> Result<()> {
-        let call = self.active.borrow().clone();
-        if self.capture_requested
-            && self
-                .worker
-                .as_ref()
-                .is_none_or(|(_, worker)| worker.is_finished())
-            && let Some(call) = call
-        {
-            self.start_audio(call, false)?;
+        // A backend may block in open/close. Never wait for it in the input loop,
+        // and never open its replacement until the old device is gone.
+        if let Some((_, worker)) = &self.worker {
+            if !worker.is_finished() {
+                return Ok(());
+            }
+            self.worker.take();
+            if !self.audio_pending && self.capture_requested {
+                self.capture_requested = false;
+                self.audio_pending = true; // Retry playback alone after capture failure.
+            }
+        }
+        if std::mem::take(&mut self.audio_pending) {
+            let active = self.active.borrow().clone();
+            if let Some(call) = active {
+                self.spawn_audio(call, self.capture_requested)?;
+            }
         }
         Ok(())
-    }
-    fn mic_requested(&self) -> bool {
-        self.capture_requested
-            && self
-                .worker
-                .as_ref()
-                .is_some_and(|(_, worker)| !worker.is_finished())
     }
     pub fn select_device(&mut self, port: audio::Port, selected: Option<String>) -> Result<()> {
         let choice = port.choice(&mut self.config.devices);
@@ -184,7 +193,7 @@ impl Lobby {
         }
         let active = self.active.borrow().clone();
         if let Some(call) = active {
-            let mic = self.mic_requested();
+            let mic = self.capture_requested;
             if mic || matches!(port, audio::Port::Output) {
                 self.start_audio(call, mic)?;
             }
@@ -197,10 +206,14 @@ impl Lobby {
             while self.departures.try_join_next().is_some() {}
         }
         self.stop_worker();
+        self.audio_pending = false;
         self.capture_requested = false;
     }
     pub async fn shutdown(mut self) {
         self.leave();
+        if let Some((_, worker)) = self.worker.take() {
+            let _ = tokio::task::spawn_blocking(move || worker.join()).await;
+        }
         while self.departures.join_next().await.is_some() {}
         for watcher in self.watchers {
             watcher.abort();

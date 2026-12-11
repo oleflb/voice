@@ -2,6 +2,34 @@ use super::*;
 use anyhow::Context;
 use nostr_relay_builder::MockRelay;
 
+#[tokio::test]
+async fn muting_does_not_wait_for_device_shutdown() -> Result<()> {
+    let mut lobby = Lobby::start(Config::open(true)?, Default::default());
+    let call = Call::new(Room::new("Test"), "Local".into());
+    call.state.lock().set_mic(true);
+    lobby.active.send_replace(Some(call.clone()));
+    lobby.capture_requested = true;
+    let stop = Arc::new(AtomicBool::new(false));
+    let (release, stalled) = std::sync::mpsc::channel();
+    lobby.worker = Some((
+        stop.clone(),
+        thread::spawn(move || {
+            stalled
+                .recv_timeout(Duration::from_secs(3))
+                .expect("the input loop blocked on device teardown");
+        }),
+    ));
+    lobby.toggle_mic(call.clone())?;
+    assert!(*call.state.lock().muted.borrow());
+    assert!(stop.load(Ordering::Acquire));
+    assert!(lobby.audio_pending);
+    lobby.leave();
+    assert!(!lobby.audio_pending);
+    release.send(())?;
+    lobby.shutdown().await;
+    Ok(())
+}
+
 #[test]
 fn partial_chat_failure_marks_the_original_line_once() {
     let mut state = crate::call::State::default();

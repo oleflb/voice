@@ -367,6 +367,9 @@ pub fn run(
         });
     {
         let mut state = call.state.lock();
+        if stop.load(Ordering::Acquire) || state.closed {
+            return Ok(());
+        }
         state.audio_available = true;
         state.redraw = true;
         state.set_mic(mic_enabled);
