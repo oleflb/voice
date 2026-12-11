@@ -481,6 +481,7 @@ fn update_peer(
     p.viewer.send_replace(None);
     p.audio_stream = Arc::new(());
     p.jitter = Default::default();
+    p.audio_send_drops = 0;
     let (tx, rx) = mpsc::channel(64);
     for (id, candidate) in p.early_ice.drain(..) {
         if id == attempt {
@@ -492,7 +493,7 @@ fn update_peer(
     p.control = Some(tx);
     let (overflow, cancelled) = tokio::sync::oneshot::channel();
     p.overflow = Some(overflow);
-    let (audio, frames) = mpsc::channel(4);
+    let (audio, frames) = mpsc::channel(crate::audio::SEND_QUEUE_FRAMES);
     p.audio = Some(audio);
     let inbox = peer::Inbox {
         control: rx,

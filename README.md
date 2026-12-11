@@ -25,6 +25,8 @@ Run `voice` and enter your display name. Both you and your friends need internet
 
 In both clients, **50% participant volume** is the balanced speech level. Go higher to boost a quiet speaker, or set it to zero to silence that person for yourself.
 
+In terminal participant details, **Audio send queue drops** counts frames your client could not enqueue for that peer on the current connection, not packets lost on the network.
+
 ## Room size and connection details
 
 The participant count (`n/16`) includes you in a call and counts known sessions, not just working links. A lobby preview counts only the sessions it has seen. Each client can connect to 15 others; older clients still have their original limit.

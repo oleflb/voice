@@ -371,7 +371,8 @@ impl Link {
     fn send_audio(&mut self, AudioFrame(at, sample, data): AudioFrame) -> Result<()> {
         {
             let state = self.call.state.lock();
-            if *state.muted.borrow()
+            if at.elapsed() > crate::audio::MAX_SEND_AGE
+                || *state.muted.borrow()
                 || state.closed
                 || state.mic_changed_at.is_some_and(|change| at < change)
             {

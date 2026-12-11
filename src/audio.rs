@@ -115,6 +115,13 @@ fn voice_encoder() -> Result<OpusEncoder> {
     Ok(encoder)
 }
 
+const PREROLL_FRAMES: usize = 5;
+// The gate can release the entire lead-in plus the current frame at once.
+// Allow two more frames for scheduling, without blocking capture on a peer.
+pub const SEND_QUEUE_FRAMES: usize = PREROLL_FRAMES + 1 + 2;
+pub const MAX_SEND_AGE: Duration =
+    Duration::from_millis(((PREROLL_FRAMES + 1 + SEND_QUEUE_FRAMES) * 20) as u64);
+
 const RESYNC_GAP: u64 = 8;
 const CONCEAL_FRAMES: u8 = 3;
 
@@ -132,7 +139,7 @@ impl SendGate {
         } else {
             self.tail = self.tail.saturating_sub(1);
         }
-        if self.tail == 0 && self.pending.len() > 5 {
+        if self.tail == 0 && self.pending.len() > PREROLL_FRAMES {
             self.pending.pop_front();
         }
     }
@@ -580,6 +587,42 @@ mod tests {
         }
         gate.queue(at, [0.; FRAME], false);
         assert_eq!(gate.tail, 0);
+    }
+
+    #[test]
+    fn stalled_link_preserves_all_onset_frames_and_counts_overflow() {
+        use crate::call::{Peer, State, Status};
+        let mut state = State::default();
+        let key = nostr_sdk::Keys::generate().public_key();
+        let member = voice_core::Member {
+            identity: key,
+            session: key,
+            name: "Listener".into(),
+            video: false,
+        };
+        let mut peer = Peer::new(member, &state.levels);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(SEND_QUEUE_FRAMES);
+        peer.status = Status::Connected;
+        peer.audio = Some(tx);
+        state.peers.insert(key, peer);
+        let at = Instant::now();
+        let mut gate = SendGate::default();
+        for i in 0..PREROLL_FRAMES {
+            gate.queue(at, [i as f32; FRAME], false);
+        }
+        gate.queue(at, [PREROLL_FRAMES as f32; FRAME], true);
+        for (_, frame) in gate.pending.drain(..) {
+            state.send_audio(at, frame[0] as u64 * FRAME as u64, Arc::from([]));
+        }
+        for i in PREROLL_FRAMES + 1..SEND_QUEUE_FRAMES {
+            state.send_audio(at, (i * FRAME) as u64, Arc::from([]));
+        }
+        assert_eq!(state.peers[&key].audio_send_drops, 0);
+        state.send_audio(at, 99999, Arc::from([]));
+        assert_eq!(state.peers[&key].audio_send_drops, 1);
+        for i in 0..SEND_QUEUE_FRAMES {
+            assert_eq!(rx.try_recv().unwrap().1, (i * FRAME) as u64);
+        }
     }
 
     #[test]

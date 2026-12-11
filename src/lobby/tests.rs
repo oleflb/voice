@@ -699,7 +699,7 @@ async fn exercise_call(
         let tx = state
             .peers
             .values()
-            .find_map(|peer| peer.audio.as_ref())
+            .find_map(|peer| peer.audio.clone())
             .context("Alice should have a live link")?;
         // Even an overflowing capture queue must leave room for chat and mute.
         let captured = Instant::now();

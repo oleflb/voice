@@ -33,6 +33,7 @@ pub struct Peer {
     pub last_speech: Option<Instant>,
     pub packets: BTreeMap<u64, Bytes>,
     pub jitter: Jitter,
+    pub audio_send_drops: u64,
     pub audio_stream: Arc<()>,
     pub control: Option<mpsc::Sender<Command>>,
     pub audio: Option<mpsc::Sender<AudioFrame>>,
@@ -62,8 +63,8 @@ impl Peer {
             .as_ref()
             .map_or_else(String::new, |e| format!("\nLast failure: {e}"));
         format!(
-            "{} · {:?}\nSignaling: {}\nICE (last observed): {ice}\nSelected path (local → remote): {path}{failure}",
-            self.member.name, self.status, self.setup
+            "{} · {:?}\nSignaling: {}\nICE (last observed): {ice}\nSelected path (local → remote): {path}{failure}\nAudio send queue drops: {}",
+            self.member.name, self.status, self.setup, self.audio_send_drops
         )
     }
 
@@ -91,6 +92,7 @@ impl Peer {
             last_speech: None,
             packets: BTreeMap::new(),
             jitter: Jitter::default(),
+            audio_send_drops: 0,
             audio_stream: Arc::new(()),
             control: None,
             overflow: None,
@@ -153,14 +155,17 @@ impl State {
     pub fn notify(&mut self, message: String) {
         self.notice = Some((Instant::now(), message));
     }
-    pub fn send_audio(&self, at: Instant, sample: u64, bytes: Arc<[u8]>) {
+    pub fn send_audio(&mut self, at: Instant, sample: u64, bytes: Arc<[u8]>) {
         for p in self
             .peers
-            .values()
+            .values_mut()
             .filter(|p| p.status == Status::Connected)
         {
-            if let Some(tx) = &p.audio {
-                let _ = tx.try_send(AudioFrame(at, sample, bytes.clone()));
+            if let Some(tx) = &p.audio
+                && let Err(mpsc::error::TrySendError::Full(_)) =
+                    tx.try_send(AudioFrame(at, sample, bytes.clone()))
+            {
+                p.audio_send_drops += 1;
             }
         }
     }
