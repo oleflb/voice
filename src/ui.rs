@@ -932,7 +932,7 @@ impl View {
                     match key {
                         KeyCode::Char('t') => self.focus = Pane::Chat,
                         KeyCode::Char('m') => {
-                            // Older terminals encode autorepeat as a stream of presses without releases.
+                            // Plain-text keys can autorepeat as presses without releases.
                             let recent = self
                                 .last_mic_key
                                 .replace(Instant::now())
@@ -1002,9 +1002,9 @@ pub fn run(lobby: &mut Lobby, shutdown: &crate::shutdown::Shutdown) -> Result<()
         #[cfg(unix)]
         crossterm::execute!(
             std::io::stdout(),
+            // Leave printable input as terminal-translated text, not unshifted keycodes.
             event::PushKeyboardEnhancementFlags(
                 event::KeyboardEnhancementFlags::REPORT_EVENT_TYPES
-                    | event::KeyboardEnhancementFlags::REPORT_ALL_KEYS_AS_ESCAPE_CODES
             )
         )?;
         crossterm::execute!(std::io::stdout(), event::EnableBracketedPaste)?;
