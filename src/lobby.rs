@@ -2,7 +2,7 @@ use crate::network::{Interface, interfaces};
 use crate::{
     audio,
     call::{Call, Peer, Status},
-    config::{Config, Room},
+    config::{Config, Room, Volume},
     peer::{self, Command},
 };
 use anyhow::Result;
@@ -177,6 +177,20 @@ impl Lobby {
             let active = self.active.borrow().clone();
             if let Some(call) = active {
                 self.spawn_audio(call, self.capture_requested)?;
+            }
+        }
+        Ok(())
+    }
+    pub fn adjust_volume(&mut self, target: Volume, up: bool) -> Result<()> {
+        if let Some(value) = self.config.adjust_volume(target, up)?
+            && let Some(call) = self.active.borrow().as_ref()
+        {
+            let mut state = call.state.lock();
+            state.levels = self.config.levels.clone();
+            if let Volume::Peer(id) = target {
+                for peer in state.peers.values_mut().filter(|p| p.member.identity == id) {
+                    peer.volume = value;
+                }
             }
         }
         Ok(())

@@ -34,6 +34,14 @@ impl Room {
 }
 pub use voice_playback::DEFAULT_PEER_VOLUME;
 
+const MAX_PEER_VOLUME: f32 = 1.0;
+
+#[derive(Clone, Copy)]
+pub enum Volume {
+    Global(crate::audio::Port),
+    Peer(nostr_sdk::PublicKey),
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Levels {
     pub output: f32,
@@ -132,6 +140,30 @@ impl Config {
         Ok(())
     }
 
+    pub fn adjust_volume(&mut self, target: Volume, up: bool) -> Result<Option<f32>> {
+        let mut next = self.levels.clone();
+        let (volume, max) = match target {
+            Volume::Global(crate::audio::Port::Input) => (&mut next.input, 4.0),
+            Volume::Global(crate::audio::Port::Output) => (&mut next.output, 4.0),
+            Volume::Peer(id) => (
+                next.peers.entry(id).or_insert(DEFAULT_PEER_VOLUME),
+                MAX_PEER_VOLUME,
+            ),
+        };
+        let value =
+            (((*volume * 10.0).round() + if up { 1.0 } else { -1.0 }) / 10.0).clamp(0.0, max);
+        if *volume == value {
+            return Ok(None);
+        }
+        *volume = value;
+        let previous = std::mem::replace(&mut self.levels, next);
+        if let Err(e) = self.persist() {
+            self.levels = previous;
+            return Err(e);
+        }
+        Ok(Some(value))
+    }
+
     pub fn add_room(&mut self, room: Room) -> Result<()> {
         ensure!(
             !self
@@ -181,6 +213,23 @@ fn save(dest: &Path, bytes: &[u8]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_volume_save_leaves_no_unsaved_changes() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("voice.json");
+        let mut profile = Config::open_at(path.clone())?;
+        let mut other = Config::open_at(path)?;
+        other.name = "Changed elsewhere".into();
+        other.persist()?;
+        let id = nostr_sdk::Keys::generate().public_key();
+        for target in [Volume::Global(crate::audio::Port::Output), Volume::Peer(id)] {
+            assert!(profile.adjust_volume(target, true).is_err());
+            assert_eq!(profile.levels.output, 1.0);
+            assert!(!profile.levels.peers.contains_key(&id));
+        }
+        Ok(())
+    }
 
     #[test]
     fn legacy_peer_gain_moves_to_balanced_midpoint_once() -> Result<()> {

@@ -1,7 +1,7 @@
 use crate::{
     audio::Port,
     call::{Call, Status},
-    config::Room,
+    config::{Room, Volume},
     lobby::Lobby,
     peer::{MAX_CHAT_BYTES, valid_chat},
 };
@@ -219,12 +219,6 @@ fn indicator(muted: bool, speech: Option<Instant>) -> &'static str {
     }
 }
 
-fn adjust(volume: &mut f32, up: bool, max: f32) -> bool {
-    let old = *volume;
-    *volume = (((*volume * 10.0).round() + if up { 1.0 } else { -1.0 }) / 10.0).clamp(0.0, max);
-    old != *volume
-}
-
 fn panel(title: &str) -> Block<'static> {
     Block::bordered()
         .border_type(BorderType::Rounded)
@@ -233,29 +227,6 @@ fn panel(title: &str) -> Block<'static> {
             format!(" {title} "),
             Style::new().cyan().bold(),
         ))
-}
-
-fn adjust_global(lobby: &mut Lobby, port: Port, up: bool) -> Result<()> {
-    fn level(port: Port, levels: &mut crate::config::Levels) -> &mut f32 {
-        match port {
-            Port::Input => &mut levels.input,
-            Port::Output => &mut levels.output,
-        }
-    }
-    let saved = level(port, &mut lobby.config.levels);
-    let previous = *saved;
-    if !adjust(saved, up, 4.0) {
-        return Ok(());
-    }
-    let value = *saved;
-    if let Err(error) = lobby.config.persist() {
-        *level(port, &mut lobby.config.levels) = previous;
-        return Err(error);
-    }
-    if let Some(call) = lobby.active.borrow().as_ref() {
-        *level(port, &mut call.state.lock().levels) = value;
-    }
-    Ok(())
 }
 
 impl View {
@@ -765,7 +736,7 @@ impl View {
         {
             match key {
                 KeyCode::Char(ch @ ('+' | '-')) => {
-                    if let Err(error) = adjust_global(lobby, *port, ch == '+') {
+                    if let Err(error) = lobby.adjust_volume(Volume::Global(*port), ch == '+') {
                         self.notice = format!("Could not save level: {error}");
                     }
                 }
@@ -996,24 +967,15 @@ impl View {
                             }
                         }
                         KeyCode::Char(ch @ ('+' | '-')) if self.focus == Pane::People => {
-                            let up = ch == '+';
-                            match self.selected {
-                                LevelRow::Me => return Ok(true),
-                                LevelRow::Peer(id) => {
-                                    let Some(peer) = state.peers.get_mut(&id) else {
-                                        return Ok(true);
-                                    };
-                                    if !adjust(&mut peer.volume, up, 1.0) {
-                                        return Ok(true);
-                                    }
-                                    let volume = peer.volume;
-                                    let identity = peer.member.identity;
-                                    state.levels.peers.insert(identity, volume);
-                                }
-                            }
-                            lobby.config.levels = state.levels.clone();
+                            let LevelRow::Peer(id) = self.selected else {
+                                return Ok(true);
+                            };
+                            let Some(peer) = state.peers.get(&id) else {
+                                return Ok(true);
+                            };
+                            let target = Volume::Peer(peer.member.identity);
                             drop(state);
-                            if let Err(error) = lobby.config.persist() {
+                            if let Err(error) = lobby.adjust_volume(target, ch == '+') {
                                 call.state
                                     .lock()
                                     .notify(format!("Could not save volume: {error}"));
