@@ -36,6 +36,7 @@ pub struct Peer {
     pub audio_stream: Arc<()>,
     pub control: Option<mpsc::Sender<Command>>,
     pub audio: Option<mpsc::Sender<AudioFrame>>,
+    pub overflow: Option<tokio::sync::oneshot::Sender<()>>,
     pub sharing: bool,
     pub viewer: watch::Sender<Option<mpsc::Sender<crate::video::Frame>>>,
     pub early_ice: Vec<(u32, str0m::Candidate)>,
@@ -68,10 +69,10 @@ impl Peer {
 
     pub fn signal(&mut self, command: Command) {
         if let Some(tx) = &self.control
-            && tx.try_send(command).is_err()
+            && let Err(mpsc::error::TrySendError::Full(_)) = tx.try_send(command)
+            && let Some(overflow) = self.overflow.take()
         {
-            // Wake the link on its independent audio channel to fail and retry this attempt.
-            self.audio = None;
+            let _ = overflow.send(());
         }
     }
 
@@ -92,6 +93,7 @@ impl Peer {
             jitter: Jitter::default(),
             audio_stream: Arc::new(()),
             control: None,
+            overflow: None,
             audio: None,
             sharing: false,
             viewer: watch::Sender::new(None),

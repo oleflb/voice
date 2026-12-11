@@ -806,8 +806,7 @@ impl Link {
                 cmd = inbox.control.recv() => match cmd { Some(cmd) => self.command(cmd)?, None => break },
                 frame = inbox.audio.recv() => match frame {
                     Some(frame) => self.send_audio(frame)?,
-                    None if inbox.control.is_closed() => break,
-                    None => bail!("peer control queue overflow"),
+                    None => break,
                 },
                 (i, incoming) = receive(&self.routes, &mut buffer) => {
                     let (source, n) = match incoming {

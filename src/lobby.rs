@@ -490,6 +490,8 @@ fn update_peer(
     }
     let owner = tx.downgrade();
     p.control = Some(tx);
+    let (overflow, cancelled) = tokio::sync::oneshot::channel();
+    p.overflow = Some(overflow);
     let (audio, frames) = mpsc::channel(4);
     p.audio = Some(audio);
     let inbox = peer::Inbox {
@@ -502,8 +504,13 @@ fn update_peer(
     let room = room.clone();
     let network = network.subscribe();
     jobs.spawn(async move {
-        let result =
-            peer::connect(network, room, member, offer, attempt, call.clone(), inbox).await;
+        let result = tokio::select! {
+            result = peer::connect(network, room, member, offer, attempt, call.clone(), inbox) => result,
+            reason = cancelled => match reason {
+                Ok(()) => Err(anyhow::anyhow!("peer control queue overflow")),
+                Err(_) => Ok(()), // Peer left or a newer attempt replaced this one.
+            },
+        };
         let mut state = call.state.lock();
         if let Some(p) = state.peers.get_mut(&id)
             && p.control
@@ -522,6 +529,7 @@ fn update_peer(
             }
             p.selected_path = None;
             p.control = None;
+            p.overflow = None;
             p.audio = None;
             p.sharing = false;
             p.viewer.send_replace(None);

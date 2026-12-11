@@ -31,6 +31,35 @@ async fn muting_does_not_wait_for_device_shutdown() -> Result<()> {
 }
 
 #[test]
+fn full_control_queue_cancels_the_attempt_without_closing_audio() {
+    let id = nostr_sdk::Keys::generate().public_key();
+    let mut peer = Peer::new(
+        Member {
+            session: id,
+            identity: id,
+            name: "Remote".into(),
+            video: false,
+        },
+        &Default::default(),
+    );
+    let (tx, rx) = mpsc::channel(1);
+    let (cancel, mut reason) = tokio::sync::oneshot::channel();
+    peer.control = Some(tx);
+    peer.audio = Some(mpsc::channel(1).0);
+    peer.overflow = Some(cancel);
+    peer.signal(Command::VideoKeyframe);
+    assert!(reason.try_recv().is_err());
+    peer.signal(Command::VideoKeyframe);
+    assert_eq!(reason.try_recv(), Ok(()));
+    assert!(peer.audio.is_some());
+    drop(rx);
+    let (cancel, _reason) = tokio::sync::oneshot::channel();
+    peer.overflow = Some(cancel);
+    peer.signal(Command::VideoKeyframe);
+    assert!(peer.overflow.is_some(), "a closed link does not overflow");
+}
+
+#[test]
 fn partial_chat_failure_marks_the_original_line_once() {
     let mut state = crate::call::State::default();
     let (tx, mut rx) = mpsc::channel(1);
