@@ -118,7 +118,6 @@ struct View {
     level_rows: Vec<LevelRow>,
     level_area: Rect,
     level_offset: usize,
-    draft: Option<TextEdit>,
     form: Option<Form>,
     notice: String,
     last_mic_key: Option<Instant>,
@@ -175,15 +174,20 @@ fn direction(key: KeyCode) -> Option<bool> {
     }
 }
 
+#[derive(Clone, Copy)]
+enum Field {
+    Name,
+    RoomName,
+    Import,
+}
+
 enum Form {
     Devices {
         port: Port,
         choices: Vec<Option<String>>,
         cursor: usize,
     },
-    Name,
-    RoomName,
-    Import,
+    Input(Field, TextEdit),
     Share(String),
     Details(nostr_sdk::PublicKey),
     Delete,
@@ -194,9 +198,9 @@ impl Form {
     fn title(&self) -> &str {
         match self {
             Self::Devices { port, .. } => port.label(),
-            Self::Name => "Welcome! Enter your display name",
-            Self::RoomName => "New session: enter a name",
-            Self::Import => "Paste a private room invite",
+            Self::Input(Field::Name, _) => "Welcome! Enter your display name",
+            Self::Input(Field::RoomName, _) => "New session: enter a name",
+            Self::Input(Field::Import, _) => "Paste a private room invite",
             Self::Share(_) => "Secret invite — share privately",
             Self::Details(_) => "Connection details",
             Self::Delete => "Delete session?",
@@ -285,24 +289,28 @@ impl View {
             panel(&format!("  {title}"))
         }
     }
+    fn input(&mut self, field: Field) {
+        self.edit(Form::Input(
+            field,
+            TextEdit::new(match field {
+                Field::Name | Field::RoomName => 64,
+                Field::Import => 1024,
+            }),
+        ));
+    }
+
     fn edit(&mut self, form: Form) {
-        self.draft = match form {
-            Form::Name | Form::RoomName => Some(TextEdit::new(64)),
-            Form::Import => Some(TextEdit::new(1024)),
-            Form::Share(_)
-            | Form::Details(_)
-            | Form::Delete
-            | Form::Leave
-            | Form::Devices { .. } => None,
-        };
         self.form = Some(form);
         self.notice.clear();
     }
 
     fn submit(&mut self, lobby: &mut Lobby) -> Result<()> {
-        let value = self.draft.as_ref().map_or("", |edit| edit.text.trim());
-        match &self.form {
-            Some(Form::Name) => {
+        let Some(Form::Input(field, editor)) = &self.form else {
+            return Ok(());
+        };
+        let value = editor.text.trim();
+        match field {
+            Field::Name => {
                 ensure!(
                     voice_core::valid_name(value),
                     "Use a display name of 1–64 bytes"
@@ -313,27 +321,18 @@ impl View {
                     return Err(error);
                 }
             }
-            Some(Form::RoomName) => {
+            Field::RoomName => {
                 let room = Room::new(value);
                 let invite = room.invite()?;
                 self.room = lobby.add_room(room)?;
                 self.edit(Form::Share(invite));
                 return Ok(());
             }
-            Some(Form::Import) => {
+            Field::Import => {
                 self.room = lobby.add_room(Room::parse(value).context("Invalid room invite")?)?;
             }
-            Some(
-                Form::Share(_)
-                | Form::Details(_)
-                | Form::Delete
-                | Form::Leave
-                | Form::Devices { .. },
-            ) => {}
-            None => {}
         }
         self.form = None;
-        self.draft = None;
         self.notice.clear();
         Ok(())
     }
@@ -503,12 +502,10 @@ impl View {
                 Form::Share(invite) => (invite.as_str(), "c copy to clipboard · Esc close"),
                 _ => ("", "Enter confirm · Esc cancel"),
             };
-            let notice = self
-                .draft
-                .as_ref()
-                .map(|edit| edit.error.as_str())
-                .filter(|s| !s.is_empty())
-                .unwrap_or(&self.notice);
+            let notice = match form {
+                Form::Input(_, edit) if !edit.error.is_empty() => &edit.error,
+                _ => &self.notice,
+            };
             let content = format!("{text}\n\n{help}\n{notice}");
             let block = panel(form.title());
             let inner = block.inner(body);
@@ -518,7 +515,7 @@ impl View {
                     .block(block),
                 body,
             );
-            if let Some(edit) = &self.draft {
+            if let Form::Input(_, edit) = form {
                 edit.draw(
                     frame,
                     Rect {
@@ -873,21 +870,19 @@ impl View {
                 }
                 KeyCode::Esc | KeyCode::Enter => {
                     self.form = None;
-                    self.draft = None;
                 }
                 _ => {}
             }
             return Ok(true);
         }
         let active = lobby.active.borrow().clone();
-        if let Some(draft) = &mut self.draft {
+        if let Some(Form::Input(field, draft)) = &mut self.form {
             match key {
                 KeyCode::Esc => {
-                    if matches!(self.form, Some(Form::Name)) {
+                    if matches!(field, Field::Name) {
                         return Ok(false);
                     }
                     self.form = None;
-                    self.draft = None;
                 }
                 KeyCode::Enter => {
                     draft.error.clear();
@@ -953,8 +948,8 @@ impl View {
             {
                 self.edit(Form::Delete)
             }
-            KeyCode::Char('n') => self.edit(Form::RoomName),
-            KeyCode::Char('i') => self.edit(Form::Import),
+            KeyCode::Char('n') => self.input(Field::RoomName),
+            KeyCode::Char('i') => self.input(Field::Import),
             KeyCode::Char('s') if self.focus == Pane::People && active.is_some() => {
                 if event.kind == KeyEventKind::Press {
                     crate::video::toggle(active.as_ref().unwrap());
@@ -1046,7 +1041,7 @@ pub fn run(lobby: &mut Lobby, shutdown: &crate::shutdown::Shutdown) -> Result<()
         tokio::sync::watch::Sender<bool>,
     )> = None;
     if lobby.config.name.is_empty() {
-        view.edit(Form::Name);
+        view.input(Field::Name);
     }
     let result = (|| {
         #[cfg(unix)]
@@ -1215,7 +1210,11 @@ pub fn run(lobby: &mut Lobby, shutdown: &crate::shutdown::Shutdown) -> Result<()
                     let input = if view.form.is_none() && view.focus == Pane::Chat {
                         Some(&mut view.chat_input)
                     } else {
-                        view.draft.as_mut()
+                        if let Some(Form::Input(_, draft)) = &mut view.form {
+                            Some(draft)
+                        } else {
+                            None
+                        }
                     };
                     if let Some(edit) = input {
                         edit.insert(text);
@@ -1287,20 +1286,27 @@ mod tests {
         view.point_at_level(1, 1, true);
         assert!(view.focus == Pane::People);
         let mut view = View::default();
-        view.edit(Form::Name);
-        view.draft.as_mut().unwrap().insert(&"é".repeat(33));
-        assert!(view.draft.as_ref().unwrap().error.contains("64"));
-        view.draft.as_mut().unwrap().insert("Alice");
+        view.input(Field::Name);
+        let Some(Form::Input(_, draft)) = &mut view.form else {
+            panic!("expected name field")
+        };
+        draft.insert(&"é".repeat(33));
+        assert!(draft.error.contains("64"));
+        draft.insert("Alice");
         view.submit(&mut first)?;
         view.key(KeyCode::Char('n'), &mut first)?;
-        view.draft.as_mut().unwrap().insert("Friday");
+        for ch in "Friday".chars() {
+            view.key(KeyCode::Char(ch), &mut first)?;
+        }
         view.submit(&mut first)?;
         let Some(Form::Share(invite)) = view.form.take() else {
             panic!("missing invite")
         };
 
-        view.edit(Form::Import);
-        view.draft.as_mut().unwrap().insert(&invite);
+        view.input(Field::Import);
+        for ch in invite.chars() {
+            view.key(KeyCode::Char(ch), &mut second)?;
+        }
         view.submit(&mut second)?;
         assert_eq!(first.config.rooms[0].secret, second.config.rooms[0].secret);
         let call = crate::call::Call::new(first.config.rooms[0].clone(), "Alice".into());
